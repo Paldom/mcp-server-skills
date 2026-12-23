@@ -1,6 +1,6 @@
 ---
 name: mcp-server-design
-description: Designs an MCP server's tool/resource/prompt surface - outcome-oriented consolidation, tool budget, naming, descriptions-as-prompts, flat typed schemas, pagination, agent-readable errors. Use when planning what an MCP server should expose, fixing wrong-tool choices by improving names and descriptions, or turning an API into MCP tools. Not for writing server code, OAuth, or deployment.
+description: Designs the tool, resource and prompt surface of an MCP server - which tools to expose, how many, names, descriptions, input schemas, pagination, error texts - and answers questions about it. Use when the user asks how to design an MCP server or its tools, however short the question (is one worth building for this service or plain function calling, how many tools, tool or resource, naming, why agents pick the wrong tool). Not for server code, auth, or hosting.
 ---
 
 # mcp-server-design

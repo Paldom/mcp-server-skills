@@ -7,6 +7,13 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+### Changed
+- `mcp-server-design` now also loads for short design questions, such as "should this be a tool or
+  a resource?". Measured live against the old description (Claude Sonnet 5.6): it missed 1 of 8
+  unseen requests, the old one 7 of 8, and neither loaded when it should not.
+
 ## [0.3.0] - 2026-12-23
 
 All six skills now target MCP spec revision 2026-07-28 and the v2 SDKs (TypeScript

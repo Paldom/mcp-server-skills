@@ -94,6 +94,9 @@
           ]
         }
       ]
-    }
+    },
+    {"type": "should_trigger", "prompt": "our mcp server has 60 tools now, is that a problem?"},
+    {"type": "should_trigger", "prompt": "should list_invoices be an mcp tool or a resource?"},
+    {"type": "should_trigger", "prompt": "snake_case or dots in mcp tool names?"}
   ]
 }

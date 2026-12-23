@@ -46,7 +46,7 @@ build an MCP server in Python that searches our ticket system
 | --- | --- |
 | Specific agents | `npx skills add Paldom/mcp-server-skills -a claude-code -a codex` |
 | GitHub CLI 2.90 or newer | `gh skill install Paldom/mcp-server-skills` |
-| One skill, pinned to a release | `gh skill install Paldom/mcp-server-skills mcp-server-auth --pin v0.3.0` |
+| One skill, pinned to a release | `gh skill install Paldom/mcp-server-skills mcp-server-auth --pin v0.3.1` |
 | Claude Code plugin | `/plugin marketplace add Paldom/mcp-server-skills`, then `/plugin install mcp-server-skills@mcp-server-skills` |
 
 ## Skills
