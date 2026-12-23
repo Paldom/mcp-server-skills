@@ -6,12 +6,14 @@ description: Deploys, operates, and distributes MCP servers - stateless scaling,
 # mcp-server-deployment
 
 Run and distribute an MCP server for real users. The failures this skill
-fixes: in-memory session state that breaks behind a load balancer, servers
+fixes: a server that answers `421` or `403` to everyone the moment it gets a real
+hostname, state in process memory that breaks behind a load balancer, servers
 with no observability into per-tool behavior, big-bang deploys of a protocol
 surface agents depend on, and "distribution" that ends at a git clone.
 
-Registry/packaging facts verified 2026-07-20 (registry is in **preview** —
-re-verify at <https://modelcontextprotocol.io/registry/> before publishing).
+Verified 2026-12-23: spec revision 2026-07-28, server.json schema 2025-12-11, MCPB
+manifest 0.3. The registry is still in **preview** — re-check
+<https://modelcontextprotocol.io/registry/quickstart> before publishing.
 
 ## When NOT to use
 
@@ -28,58 +30,75 @@ re-verify at <https://modelcontextprotocol.io/registry/> before publishing).
 | Audience | Ship as |
 | --- | --- |
 | Technical users, local | npm/PyPI package run over stdio (pinned install command; never `npx -y pkg@latest` in docs) |
-| Non-technical users, local | **MCPB bundle** (`.mcpb`, ex-`.dxt`): zip + manifest, one-click install; mark secrets `"sensitive": true` → OS keychain |
+| Non-technical users, local | **MCPB bundle** (`.mcpb`): zip + manifest, one-click install; mark secrets `"sensitive": true` → OS keychain |
 | Multi-user / SaaS | hosted Streamable HTTP service |
 | Both local + remote | one core tool layer, thin per-transport entrypoints |
 
 ### 2. Architect the remote service stateless
 
-- App nodes hold **no** cross-request state: sessions/workflow state live in
-  Redis/Postgres keyed by session id (bound to user identity), so any node
-  serves any request behind a plain load balancer. Sticky sessions are a
-  liability, not a strategy — and the 2026-07-28 spec revision removes
-  protocol sessions entirely, so statelessness is also future-proofing.
+- The protocol has no sessions: every request stands alone, so any node answers any
+  request behind a plain load balancer. Keep it that way: job, basket and workflow
+  state live in Redis/Postgres under explicit handles bound to the user.
+- **What still ties nodes together**, and is forgotten until the second replica:
+  - a shared `requestState` key (and, in Python, the same server name) if any tool asks
+    the user something mid-call; the default key is random per process, so retries fail
+    at random with `Invalid or expired requestState`;
+  - a shared bus for `subscriptions/listen` if you announce changes; otherwise turn
+    `listChanged` off;
+  - clients on 2025 revisions: Python keeps *their* sessions in memory unless
+    `stateless_http=True`; TypeScript's `createMcpHandler` serves them without sessions.
+- **Set the Host/Origin allowlist before the first deploy.** Python answers every
+  request to a real hostname with `421` until `transport_security` names it. Binding to
+  `0.0.0.0` instead "fixes" that by switching the protection off.
 - Modular monolith first; queue/workers behind slow or fan-out tools to keep
-  p95 tool latency flat; microservices only for concrete org/scale
-  boundaries.
-- Serverless caveats: ~30s execution ceilings kill long tool calls (use
-  progress + async patterns from `mcp-server-implementation`), and long-lived
-  SSE streams need platform support. Managed MCP platforms and gateways
-  (auth/rate-limit/audit termination) are legitimate shortcuts — the auth
-  requirements move there, they don't disappear.
+  p95 tool latency flat; microservices only for concrete org/scale boundaries.
+- Serverless: request ceilings kill long tool calls and long-lived streams. Return a job
+  handle, and switch `listChanged` off so clients do not hold a stream open.
+- Managed MCP platforms and gateways (auth/rate-limit/audit termination) are legitimate
+  shortcuts — the auth requirements move there, they don't disappear. Gateways can route
+  and limit on `Mcp-Method` / `Mcp-Name` without parsing bodies; the server verifies that
+  the headers match the body.
 
 ### 3. Health and rollout
 
 - Liveness = process wedged; **readiness = real dependency health** (DB,
   cache, downstream APIs, auth discovery) — not "port open".
-- Progressive delivery: canary or blue/green; at each step verify
-  `initialize`, auth discovery, and one canonical `tools/call` before
-  shifting more traffic. The per-request nature of Streamable HTTP makes
-  canaries cheap — use them.
+- Progressive delivery: canary or blue/green; at each step run a scripted client:
+  `server/discover`, the auth metadata, one canonical `tools/call`, and an `initialize`
+  as long as you serve 2025 clients. Then shift more traffic. Every call is one
+  independent request, which makes canaries cheap — use them.
 - Containers: slim base, non-root, pinned image tags, resource limits.
 
 ### 4. Observability per tool call
 
-- **One structured log line + one trace span per tool invocation.** Span
-  names like `tools.call.<tool_name>`; include identity/session as trace
-  attributes and log fields — never as metric labels (cardinality).
-- Metrics that matter: per-tool call count, latency percentiles, error rate,
-  `isError` rate, active streams/sessions, downstream latency, token/cost
-  counters where billable.
-- Alert on: sustained 5xx, auth-discovery failures, tool timeout spikes,
-  readiness drops, per-caller cost anomalies. Behavioral anomalies (guardrail
-  blocks, weird session lengths) are the security signal —
-  `mcp-server-security` consumes these.
-- OpenTelemetry end-to-end; logs redact secrets/PII (audit-store rules live
-  in `mcp-server-security`).
+- **Use the OpenTelemetry MCP conventions; do not invent names.** Span
+  `tools/call <tool>`, attributes `mcp.method.name`, `gen_ai.tool.name`, `error.type`;
+  histogram `mcp.server.operation.duration`. The Python SDK emits the spans by default,
+  TypeScript with `{ openTelemetry: true }`; both need an exporter. Trace context
+  travels in `_meta` (`traceparent`).
+- `isError` results are HTTP 200, so load-balancer metrics never see them: alert on the
+  per-tool error rate from the spans.
+- One structured log line per call with the same trace id. Identity goes in span
+  attributes and log fields — never in metric labels (cardinality).
+- Alert on: sustained 5xx, 421/403 after a deploy, auth-discovery failures, tool timeout
+  spikes, readiness drops, per-caller cost anomalies. Guardrail blocks are the security
+  signal — `mcp-server-security` consumes these.
+- Logs redact secrets/PII (audit-store rules live in `mcp-server-security`).
 
 ### 5. Package for local install
 
-MCPB: manifest + server files zipped; supports Node/Python/binary; Claude
-Desktop bundles a Node runtime; secrets marked `"sensitive"` are stored in
-the OS keychain. Keep the manifest's env/config schema minimal and validated
-at startup. For npm/PyPI: ship an executable entrypoint (`npx your-server` /
-`uvx your-server`), document the exact pinned client-config JSON, and keep
+MCPB: `manifest.json` + server files zipped. Node is the low-friction choice (Claude
+Desktop ships a Node runtime); a classic Python bundle cannot portably carry compiled
+dependencies, and the MCP SDK has one (pydantic), so use the `uv` server type.
+Validate before packing: every `user_config` field needs a `description`, which most
+examples forget.
+
+```bash
+npx @anthropic-ai/mcpb@2.1.2 validate manifest.json && npx @anthropic-ai/mcpb@2.1.2 pack . acme-tickets.mcpb
+```
+
+For npm/PyPI: ship an executable entrypoint (`npx your-server@1.2.3` /
+`uvx your-server@1.2.3`), document the exact pinned client-config JSON, and keep
 tool code per-call self-contained so a misconfigured install can still start
 and list tools (users see the config error at call time, not a dead server).
 Server docs ship with the package: every tool documented with at least a few
@@ -88,27 +107,36 @@ working invocation examples, required permissions/scopes, and rate limits.
 ### 6. Publish to the MCP Registry
 
 ```bash
-brew install mcp-publisher            # or the release binary
+brew install mcp-publisher            # or a pinned release binary; CI: see operations.md
 mcp-publisher init                    # scaffolds server.json
-mcp-publisher login github            # verifies the io.github.* namespace
-mcp-publisher publish
+python3 "${CLAUDE_SKILL_DIR}/scripts/check_server_json.py" server.json --package-json package.json
+mcp-publisher validate                # online schema check, publishes nothing
+mcp-publisher login github            # the io.github.<user>/* namespace
+mcp-publisher publish                 # permanent: ask the user first
 ```
 
-`server.json` (schema: static.modelcontextprotocol.io) points at your
-packages (npm/PyPI/Docker) and/or `remotes` URL; npm packages must carry a
-matching `mcpName` field in package.json for verification; custom-domain
-namespaces verify via DNS/HTTP challenge. The registry hosts **metadata
-only**, is consumed by downstream sub-registries, does not security-review
-listings, and is in preview — expect possible breaking changes.
-`python3 "${CLAUDE_SKILL_DIR}/scripts/check_server_json.py" server.json`
-gates the manifest before publishing.
+**Stop before `publish` and get the user's go-ahead.** A published version and its
+metadata cannot be changed or erased, only hidden (`mcp-publisher status --status deleted`).
+
+- The package goes out first; the registry then checks an ownership marker in it: npm
+  `mcpName` in package.json, PyPI/NuGet/Cargo an `mcp-name: <server-name>` line in the
+  README, Docker the label `io.modelcontextprotocol.server.name`. MCPB needs a
+  `fileSha256` and a GitHub/GitLab release URL.
+- Refused: a description over 100 characters, a name whose capitals differ from the
+  GitHub owner, a version range, a `version` field on a Docker package.
+  `mcp-publisher validate` misses the per-package rules; the bundled script has them.
+- `login github` cannot publish under an **organization** namespace; use GitHub Actions
+  (OIDC) or a token with `read:org`. Custom domains verify by DNS/HTTP challenge.
+- The registry stores **metadata only**, feeds downstream catalogs, and does not
+  security-review listings. Private servers do not belong there.
 
 ### 7. Version without breaking clients
 
 - Server/package: **semver** — breaking tool-interface change = major.
-- Protocol: date-based revisions negotiated per session; support the current
-  revision plus what your real clients need; send/expect
-  `MCP-Protocol-Version` correctly (mechanics in `mcp-server-implementation`).
+- Protocol: date-based revisions, named on every request. Serve 2026-07-28 *and* the
+  2025 handshake until your real clients have moved; clients that only speak the old one
+  cannot upgrade themselves mid-connection. Watch the share of `initialize` requests to
+  know when to stop. Deprecated features stay at least twelve months.
 - Tool surface stability: additive fields over renames; deprecate with a
   notice window in tool descriptions (agents read them) before removal;
   schema-snapshot diff in CI (`mcp-server-testing`) catches accidents.
@@ -117,30 +145,36 @@ gates the manifest before publishing.
 
 ## Output spec
 
-A production deployment: stateless nodes with externalized state; readiness
-gated on real dependencies; canary rollout verifying init/auth/tool-call;
-per-tool logs+spans+metrics with low-cardinality labels and actionable
-alerts; local packages (npm/PyPI and/or MCPB) with pinned install docs;
-registry entry published from a validated `server.json` under a verified
-namespace; semver + protocol compatibility note in the README.
+A production deployment: stateless nodes, external state under handles, shared
+`requestState` key; Host/Origin allowlist set; readiness gated on real dependencies;
+canary rollout verifying discover/auth/tool-call; per-tool spans+logs+metrics with
+low-cardinality labels and actionable alerts; local packages (npm/PyPI and/or MCPB) with
+pinned install docs; a validated `server.json`, published only after the user agreed;
+semver + protocol compatibility note in the README.
 
 ## Gotchas
 
-- In-memory session state is the #1 horizontal-scaling breaker — externalize
-  before adding replicas, or go stateless and skip sessions entirely.
+- A fresh deploy that refuses every client is the Host allowlist until proven otherwise.
+  The client only shows a generic transport error; the reason is in the server log.
+- Behind a TLS-terminating proxy, make the app trust `X-Forwarded-Proto` (uvicorn:
+  `--proxy-headers --forwarded-allow-ips=<proxy>`), or it redirects clients to `http://`
+  and they refuse.
 - Client configs pinned to `@latest` re-introduce the supply-chain risk your
   pinning removed — pin in docs and MCPB manifests too.
-- Registry preview status is real: entries/data may reset before GA; don't
+- Registry preview status is real: data may be reset before GA; don't
   make the registry your only distribution channel.
-- Corporate proxies and some LBs buffer or kill long-lived SSE — test the GET
-  stream through the real ingress path, enable heartbeats, and prefer JSON
-  response mode where streams aren't needed.
+- Proxies buffer or kill SSE. Send `X-Accel-Buffering: no`, test a progress-reporting
+  tool through the real ingress, and prefer plain JSON responses where nothing streams.
+  A cut stream is not resumed: the client repeats the whole call, so writes need
+  idempotency keys.
+- `cacheScope: "public"` lets any proxy hand a list to any user. Keep `private` unless the
+  list is identical for everyone.
 - A gateway that terminates auth/ratelimits does not exempt the server from
   validating what reaches it — defense in depth, not delegation.
 
 ## Pointers
 
-- `references/operations.md` — reference architecture, probe/rollout/OTel
-  examples, MCPB manifest anatomy, server.json anatomy, gateway pattern,
-  versioning matrix template.
-- `scripts/check_server_json.py` — deterministic registry-manifest gate.
+- `references/operations.md` — reference architecture, probe/rollout/telemetry
+  examples, MCPB manifest and server.json anatomy, publishing from CI, gateway pattern,
+  compatibility matrix template. Read the section for the step you are on.
+- `scripts/check_server_json.py` — deterministic registry-manifest gate, offline.

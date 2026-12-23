@@ -62,6 +62,38 @@
         "recommends schema-level fixes too (typed flat parameters, enums, defaults) rather than stuffing constraints into prose",
         "explains that descriptions are routing prompts for the agent, not human API docs"
       ]
+    },
+    {
+      "type": "quality",
+      "prompt": "turn openapi.json into the tool list for an mcp server for our support team, write it to tools.json",
+      "files": {
+        "openapi.json": "{\n \"openapi\": \"3.1.0\",\n \"info\": {\n  \"title\": \"Shop back office\",\n  \"version\": \"1.0.0\",\n  \"description\": \"Support agents use it to find a customer's orders, explain delays and issue refunds.\"\n },\n \"paths\": {\n  \"/customers\": {\n   \"get\": {\n    \"operationId\": \"listCustomers\",\n    \"summary\": \"List customers\"\n   },\n   \"post\": {\n    \"operationId\": \"createCustomer\",\n    \"summary\": \"Create a customer\"\n   }\n  },\n  \"/customers/{id}\": {\n   \"get\": {\n    \"operationId\": \"getCustomer\",\n    \"summary\": \"Get a customer\"\n   },\n   \"patch\": {\n    \"operationId\": \"updateCustomer\",\n    \"summary\": \"Update a customer\"\n   },\n   \"delete\": {\n    \"operationId\": \"deleteCustomer\",\n    \"summary\": \"Delete a customer\"\n   }\n  },\n  \"/orders\": {\n   \"get\": {\n    \"operationId\": \"listOrders\",\n    \"summary\": \"List orders\"\n   },\n   \"post\": {\n    \"operationId\": \"createOrder\",\n    \"summary\": \"Create a order\"\n   }\n  },\n  \"/orders/{id}\": {\n   \"get\": {\n    \"operationId\": \"getOrder\",\n    \"summary\": \"Get a order\"\n   },\n   \"patch\": {\n    \"operationId\": \"updateOrder\",\n    \"summary\": \"Update a order\"\n   },\n   \"delete\": {\n    \"operationId\": \"deleteOrder\",\n    \"summary\": \"Delete a order\"\n   }\n  },\n  \"/products\": {\n   \"get\": {\n    \"operationId\": \"listProducts\",\n    \"summary\": \"List products\"\n   },\n   \"post\": {\n    \"operationId\": \"createProduct\",\n    \"summary\": \"Create a product\"\n   }\n  },\n  \"/products/{id}\": {\n   \"get\": {\n    \"operationId\": \"getProduct\",\n    \"summary\": \"Get a product\"\n   },\n   \"patch\": {\n    \"operationId\": \"updateProduct\",\n    \"summary\": \"Update a product\"\n   },\n   \"delete\": {\n    \"operationId\": \"deleteProduct\",\n    \"summary\": \"Delete a product\"\n   }\n  },\n  \"/refunds\": {\n   \"get\": {\n    \"operationId\": \"listRefunds\",\n    \"summary\": \"List refunds\"\n   },\n   \"post\": {\n    \"operationId\": \"createRefund\",\n    \"summary\": \"Create a refund\"\n   }\n  },\n  \"/refunds/{id}\": {\n   \"get\": {\n    \"operationId\": \"getRefund\",\n    \"summary\": \"Get a refund\"\n   },\n   \"patch\": {\n    \"operationId\": \"updateRefund\",\n    \"summary\": \"Update a refund\"\n   },\n   \"delete\": {\n    \"operationId\": \"deleteRefund\",\n    \"summary\": \"Delete a refund\"\n   }\n  },\n  \"/shipments\": {\n   \"get\": {\n    \"operationId\": \"listShipments\",\n    \"summary\": \"List shipments\"\n   },\n   \"post\": {\n    \"operationId\": \"createShipment\",\n    \"summary\": \"Create a shipment\"\n   }\n  },\n  \"/shipments/{id}\": {\n   \"get\": {\n    \"operationId\": \"getShipment\",\n    \"summary\": \"Get a shipment\"\n   },\n   \"patch\": {\n    \"operationId\": \"updateShipment\",\n    \"summary\": \"Update a shipment\"\n   },\n   \"delete\": {\n    \"operationId\": \"deleteShipment\",\n    \"summary\": \"Delete a shipment\"\n   }\n  }\n }\n}"
+      },
+      "expected_behavior": [
+        "writes a tools.json with far fewer tools than the 25 endpoints, derived from what support agents do",
+        "tells the model when to use a tool and when to use a sibling instead",
+        "bounds every list with a limit"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "tools.json",
+            "\\A(?!(?:(?:(?!\"inputSchema\")[\\s\\S])*\"inputSchema\"){16})[\\s\\S]*\"inputSchema\""
+          ]
+        },
+        {
+          "file_regex": [
+            "tools.json",
+            "(?i)\\b(not for|do not use|don't use|instead of|use \\w+ instead)\\b"
+          ]
+        },
+        {
+          "file_regex": [
+            "tools.json",
+            "\"limit\"\\s*:\\s*\\{"
+          ]
+        }
+      ]
     }
   ]
 }

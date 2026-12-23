@@ -1,121 +1,125 @@
-# Wire contract: lifecycle + Streamable HTTP (spec 2025-11-25)
+# Wire contract: base protocol + Streamable HTTP (spec 2026-07-28)
 
-Every claim verified against the official spec pages on 2026-07-20
-(<https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle> and
-`/basic/transports`). SDKs implement most of this; you still own the
-security-relevant parts and the deployment behavior.
+Verified against the spec pages on 2026-12-23
+(<https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http>,
+`/basic/versioning`, `/basic/patterns/mrtr`, `/server/utilities/caching`). The v2 SDKs
+implement this. Read it to debug a 4xx, to write a gateway, or when there is no SDK.
 
-**Contents:** [Lifecycle](#lifecycle) · [stdio rules](#stdio-rules) ·
-[Streamable HTTP rules](#streamable-http-rules) · [Sessions](#sessions) ·
-[Resumability & SSE polling](#resumability--sse-polling) ·
-[Migrating off HTTP+SSE](#migrating-off-httpsse) ·
-[2026-07-28 horizon](#2026-07-28-horizon)
+**Contents:** [One request](#one-request) · [Status and error codes](#status-and-error-codes) ·
+[Results](#results) · [Input required](#input-required-mrtr) ·
+[Subscriptions](#subscriptions) · [stdio](#stdio) · [Clients on 2025 revisions](#clients-on-2025-revisions) ·
+[Moving off HTTP+SSE](#moving-off-httpsse)
 
-## Lifecycle
+## One request
 
-1. Client sends `initialize` (its `protocolVersion`, capabilities, clientInfo).
-   It MUST be the first interaction; do not cancel it.
-2. Server responds with the same version if supported, else its own latest;
-   plus its capabilities, `serverInfo`, and optional `instructions` (a usage
-   manual the host may feed the model — write one).
-3. Client sends `notifications/initialized`. Only then start normal traffic.
-4. Shutdown has no protocol message: stdio = client closes stdin (then SIGTERM,
-   SIGKILL); HTTP = close connections. Handle abrupt death gracefully.
+There is no handshake and no session. Every request stands alone, as its own POST to
+one endpoint:
 
-Capabilities you declare must be real: `tools.listChanged` implies you emit
-`notifications/tools/list_changed`; `resources.subscribe` implies you handle
-`resources/subscribe`. Invoking un-negotiated features is a protocol violation.
-Timeouts: enforce per-request timeouts both directions; progress notifications
-MAY reset the clock but keep an absolute maximum.
+```http
+POST /mcp HTTP/1.1
+Content-Type: application/json
+Accept: application/json, text/event-stream
+MCP-Protocol-Version: 2026-07-28
+Mcp-Method: tools/call
+Mcp-Name: tickets_search
 
-## stdio rules
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+  "name":"tickets_search","arguments":{"query":"db"},
+  "_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities":{},
+    "io.modelcontextprotocol/clientInfo":{"name":"curl","version":"0"}}}}
+```
 
-- Messages are newline-delimited JSON-RPC over stdin/stdout, UTF-8, no embedded
-  newlines.
-- stdout carries **only** MCP messages. stderr may carry any logging (any
-  level — broadened in 2025-11-25); clients may capture or ignore it.
-- Credentials via environment variables; the OAuth authorization spec is
-  explicitly not for stdio.
-- The client spawns you: absolute paths in client configs; the environment is
-  the client's, not your shell's.
-
-## Streamable HTTP rules
-
-One MCP endpoint (e.g. `https://host/mcp`) supporting POST and GET.
-
-| Rule | Detail |
+| Part | Rule |
 | --- | --- |
-| POST per message | every client JSON-RPC message is a new POST with `Accept: application/json, text/event-stream` |
-| Response forms | server returns one JSON object (`application/json`) **or** an SSE stream (`text/event-stream`); clients must support both. Notifications/responses POSTed by the client → `202 Accepted`, no body |
-| GET stream | opens the optional server→client push stream; server MUST return SSE or 405 |
-| `MCP-Protocol-Version` header | client sends it on every post-initialize request; absent → server SHOULD assume `2025-03-26`; invalid/unsupported → 400 |
-| Origin validation | servers MUST validate `Origin`; invalid → **403** (MUST, new in 2025-11-25). This is the DNS-rebinding defense — do it even on unauthenticated local servers |
-| Local binding | bind `127.0.0.1`, not `0.0.0.0`, for localhost servers |
-| Auth | SHOULD authenticate all remote connections — `mcp-server-auth` |
+| `_meta` | `protocolVersion` and `clientCapabilities` are required on every request; `clientInfo` is optional and unverified: never use it for a decision |
+| `MCP-Protocol-Version` | must equal the `_meta` value |
+| `Mcp-Method` | on every request |
+| `Mcp-Name` | on `tools/call`, `prompts/get` (`params.name`) and `resources/read` (`params.uri`); non-ASCII travels as `=?base64?...?=` |
+| Response | one JSON object, or an SSE stream for this request only: progress first, the result last. Send `X-Accel-Buffering: no` with SSE |
+| Cancellation | the client closes the stream. Stop work; there is no resume (`Last-Event-ID` is gone) and the client re-issues the request |
+| `Origin` | present and not allowed → 403. Local servers bind `127.0.0.1` |
 
-## Sessions
+A tool parameter can be mirrored into a header for routing: `"x-mcp-header": "Region"` in
+its schema makes clients send `Mcp-Param-Region`. Only string/integer/boolean properties,
+unique names, never a secret. One invalid annotation makes HTTP clients drop the whole tool.
 
-Optional. If you issue `Mcp-Session-Id` on the InitializeResult (visible ASCII,
-cryptographically secure):
+## Status and error codes
 
-- Client MUST echo it on all subsequent requests; request without it → 400.
-- Expired/terminated session → 404; the client then re-initializes.
-- Client SHOULD send HTTP DELETE to end a session (405 if you don't allow it).
-- Sessions are **routing/lookup state, never authentication** (hard spec MUST
-  NOT). Authorization rides the `Authorization` header on every request.
-- For horizontal scaling keep session state in Redis/Postgres keyed by
-  session id (bind keys to user identity: `user_id:session_id`) so any node
-  serves any request — see `mcp-server-deployment`.
+| Situation | HTTP | JSON-RPC |
+| --- | --- | --- |
+| Header missing or different from the body | 400 | `-32020` HeaderMismatch |
+| Client lacks a capability the call needs | 400 | `-32021`, `data.requiredCapabilities` |
+| Version not supported | 400 | `-32022`, `data.supported` lists yours |
+| Required `_meta` field missing | 400 | `-32602` |
+| Unknown method | 404 | `-32601` |
+| Unknown tool, bad cursor, resource not found | - | `-32602` (`-32002` is retired) |
+| GET or DELETE on the endpoint | 405 | - |
+| Bad `Origin` | 403 | - |
 
-Prefer the stateless pattern (no session ids) unless you have real
-cross-request state: less to secure, nothing to externalize, and it matches
-where the protocol is going.
+Do not invent codes between `-32020` and `-32099`; that range belongs to the spec.
 
-## Resumability & SSE polling
+## Results
 
-- Attach `id` fields to SSE events; IDs are unique per session and encode the
-  stream they belong to.
-- Client resumes by GET + `Last-Event-ID`; replay only messages from that
-  stream, never another's.
-- Disconnect ≠ cancellation: a dropped stream means retry/resume, not abort;
-  cancellation is only `notifications/cancelled`.
-- SSE polling (2025-11-25, SEP-1699): server SHOULD send a primer event
-  immediately (event id + empty data), MAY close the connection at will
-  (SHOULD send `retry` first); clients poll by reconnecting.
+- Every result has `resultType`: `"complete"`, `"input_required"`, or a value from an
+  extension the client declared.
+- `server/discover` is mandatory: `supportedVersions`, `capabilities`, optional
+  `instructions` (a short usage manual the host may show the model; write one).
+- `server/discover`, the four list methods and `resources/read` must carry `ttlMs` and
+  `cacheScope`. SDK defaults are `0` and `private`. `public` means any proxy may serve it
+  to any user, even behind auth: use it only for lists that are the same for everyone.
+- A list may vary by the caller's authorization, never by connection.
 
-## Migrating off HTTP+SSE
+## Input required (MRTR)
 
-The 2024-11-05 two-endpoint HTTP+SSE transport is deprecated since revision
-**2025-03-26** (formally Deprecated in the lifecycle registry; vendors are
-setting hard shutdown dates). Migration:
+`tools/call`, `prompts/get` and `resources/read` may answer with
+`resultType: "input_required"` and `inputRequests` (elicitation; sampling and roots are
+deprecated) and/or an opaque `requestState`. The client sends the original request again,
+with a new `id`, `inputResponses` and the unchanged `requestState`. Treat `requestState` as
+attacker-controlled: sign it, bind it to the caller and the request, give it a short expiry,
+and enforce single use server-side where it matters.
 
-1. Stand up the single Streamable HTTP endpoint.
-2. Optionally keep the old `/sse` + message endpoints alongside during a
-   window; clients auto-detect by POSTing an InitializeRequest to the new
-   endpoint and falling back to GET-expecting-`endpoint`-event on 4xx.
-3. Announce a shutdown date; delete the legacy path.
+## Subscriptions
 
-## 2026-07-28 horizon
+`subscriptions/listen` is a POST whose SSE response stays open and carries only the change
+notifications the client asked for (`toolsListChanged`, `resourceSubscriptions`, ...). The
+first message is `notifications/subscriptions/acknowledged`. Send a comment line (`:`) as a
+keep-alive. The stream lives on one replica, so publishing from another needs a shared bus
+(both SDKs have the hook, neither ships one across processes). Not needed? Do not advertise
+`listChanged`.
 
-The next revision (release candidate at authoring time; verify at
-<https://modelcontextprotocol.io/specification/draft/changelog>) is the largest
-since launch. Nothing switches off for 2025-11-25 implementations on that date
-(deprecated features stay ≥12 months), but design new servers so the moves are
-cheap:
+## stdio
 
-- **Stateless core**: `initialize` handshake and protocol-level sessions
-  (`Mcp-Session-Id`) removed; version/capabilities travel per-request in
-  `_meta`; new required `server/discover` RPC; SSE resumability removed
-  (broken stream = re-issue the request).
-- **Server-initiated requests replaced by MRTR** (`resultType:
-  "input_required"` + client retry); roots/sampling/logging deprecated —
-  prefer tool parameters, direct LLM APIs, and stderr/OTel logging today.
-- Subscriptions move to a single long-lived `subscriptions/listen` POST
-  stream; `ping` and `logging/setLevel` removed; new `Mcp-Method`/`Mcp-Name`
-  headers; caching metadata (`ttlMs`, `cacheScope`) on list results.
-- Tasks moves from experimental core to the `io.modelcontextprotocol/tasks`
-  extension.
+Newline-delimited JSON-RPC over stdin/stdout, UTF-8, no embedded newlines; the same `_meta`,
+no headers. stdout carries only MCP messages, stderr anything. Cancellation is
+`notifications/cancelled`. Exit when stdin closes. The process is not a conversation: one
+connection can carry several, so keep no per-connection state. Credentials come from the
+environment; the authorization spec does not apply.
 
-Practical translation: keep servers stateless where possible, don't couple new
-code to protocol sessions or server-initiated requests, and pin the spec
-revision you target in your README.
+## Clients on 2025 revisions
+
+They open with `initialize` and send none of the new headers. A server that speaks only
+2026-07-28 rejects them, and they cannot adapt, so keep serving both until your clients have
+moved. The v2 SDKs do, on the same endpoint:
+
+| | TypeScript `createMcpHandler` | Python `streamable_http_app` |
+| --- | --- | --- |
+| Default for 2025 clients | stateless, no `Mcp-Session-Id` | sessions in process memory |
+| More than one worker | nothing to do | `stateless_http=True`, or sticky routing |
+| Turn them away | `{ legacy: "reject" }` | no switch |
+
+Where sessions exist: the ID is a random lookup key bound to the user, never
+authentication; missing → 400, unknown → 404 and the client initializes again. Without
+sessions, 2025 clients lose server-to-client requests and stream resumption.
+
+## Moving off HTTP+SSE
+
+The two-endpoint transport of 2024-11-05 has been deprecated since 2025-03-26 and may be
+removed from a future revision.
+
+1. Serve the single `/mcp` endpoint next to the old `/sse` + message endpoints, on its own
+   path. Clients try a POST first and fall back to the old GET stream on 400, 404 or 405.
+2. For a TypeScript server that cannot move at once, v2 ships the old transport frozen in
+   `@modelcontextprotocol/server-legacy/sse`. Python: `mcp.run(transport="sse")` still works.
+3. Watch the old endpoint's traffic, announce a date, delete it.

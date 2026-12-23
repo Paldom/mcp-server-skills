@@ -27,6 +27,8 @@ jobs:
           python3 scripts/test_run_evals.py
           python3 scripts/test_validate_skills.py
           python3 scripts/test_live_evals.py
+      - name: Self-test the bundled checkers
+        run: for s in skills/*/scripts/*.py; do python3 "$s" --self-test || exit 1; done
       - name: Install dev tooling
         run: pip install --quiet -r requirements-dev.txt
       # Same pinned ruff as .pre-commit-config.yaml and requirements-dev.txt, so a

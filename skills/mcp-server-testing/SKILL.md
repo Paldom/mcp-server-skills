@@ -12,9 +12,11 @@ encodes the missing layers: protocol verification (Inspector + conformance)
 and agent evaluation (verifiable tasks + transcript-driven iteration) —
 the methodology agents skip, producing servers that "work" and fail in use.
 
+Commands verified 2026-12-23: Inspector 2.20, conformance 0.2.0, spec 2026-07-28.
+
 ## When NOT to use
 
-- Fixing the bugs testing finds (stdout pollution, lifecycle, schema code) →
+- Fixing the bugs testing finds (stdout pollution, transport, schema code) →
   `mcp-server-implementation`. Rewriting descriptions/surface →
   `mcp-server-design`.
 - Security checklists/scans → `mcp-server-security`. Auth flow issues →
@@ -23,38 +25,56 @@ the methodology agents skip, producing servers that "work" and fail in use.
 
 ## Workflow
 
-### 1. Gate 0 — build and start
+### 1. Gate 0 — build, start, in-memory tests
 
-`tsc`/`py_compile` passes; the server starts; env validation fails loudly.
-Unit-test business logic as plain functions — if logic is only testable
-through the protocol, the layering is wrong.
+Build passes; the server starts; missing env config fails loudly. Unit-test
+business logic as plain functions, then call every tool through an in-process
+client (Python `Client(mcp)`, TypeScript `Client` over `handler.fetch`): no port, no
+subprocess, and the schema, error and result handling are the real ones. It skips
+stdout and HTTP auth, so it never replaces step 2.
 
 ### 2. Protocol verification with Inspector
 
-```bash
-npx @modelcontextprotocol/inspector node dist/index.js   # or any launch cmd
-uv run mcp dev server.py                                  # python shortcut
-```
-
-Web UI (localhost:6274) + CLI mode for scripting. Exercise **every** primitive:
-each tool with valid input, at least one error path each (expect `isError`
-results with recovery text, not protocol errors or crashes), empty-result
-behavior (explanatory text, never nothing), oversized-input rejection.
-Works-in-Inspector-but-not-in-client points at stdout pollution, paths, or env
-— that's `mcp-server-implementation` territory. Keep Inspector current
-(CVE-2025-49596 affected versions before 0.14.1).
-
-### 3. Conformance suite
+Say which protocol era you test. The Inspector defaults to the 2025 handshake, so
+without `--protocol-era modern` the path current clients use stays untested. Run both
+if you serve both.
 
 ```bash
-npx @modelcontextprotocol/conformance server --url http://localhost:3000/mcp
-npx @modelcontextprotocol/conformance list        # available scenarios
+npx @modelcontextprotocol/inspector@2 --cli node dist/index.js --protocol-era modern \
+  --method tools/list --strict
+npx @modelcontextprotocol/inspector@2 --cli node dist/index.js --protocol-era modern \
+  --method tools/call --tool-name orders_search --tool-arg email=a@example.com --format json
 ```
 
-Official scenario-based checks of lifecycle/transport/feature behavior
-(`--spec-version` selects the revision). Triage every failure; a server that
-passes Inspector clicking but fails conformance has protocol bugs real
-clients will find.
+For a remote server put `https://host/mcp --transport http` in place of the launch
+command; drop `--cli` for the web UI; pass the server's environment with `-e KEY=value`.
+The exit codes make the CLI a test tool: `5` the tool answered `isError`, `6` `--strict`
+found a schema some clients reject, `3` auth, `4` unreachable, `14` the stdio server
+never came up.
+
+Exercise **every** primitive: each tool with valid input, at least one error path
+each (expect `isError` with recovery text, not a protocol error or a crash; read the
+text for leaked internals), empty results (explanatory text, never nothing), oversized
+input. Works-in-Inspector-but-not-in-client points at stdout pollution, paths, or env —
+that's `mcp-server-implementation` territory.
+
+### 3. Conformance suite: run the part that fits your server
+
+The official suite is written for SDK test servers: most scenarios call fixtures such as
+`test_simple_text`, so a correct product server **fails a full run**. Do not chase that,
+and never add the fixtures to a production server. These scenarios need no fixture:
+
+```bash
+( for s in tools-list caching http-header-validation dns-rebinding-protection; do
+  npx @modelcontextprotocol/conformance@0.2.0 server --url http://127.0.0.1:3000/mcp --scenario $s || exit 1
+done )
+```
+
+Add `resources-list` / `prompts-list` if you expose those. Without `--spec-version` a
+scenario runs at 2026-07-28; for 2025 clients run `server-initialize`, `ping` and
+`tools-list` again with `--spec-version 2025-11-25`. `dns-rebinding-protection` is for a
+localhost bind. `server-stateless` is worth reading once: ignore checks marked "Not
+testable: server does not list the diagnostic tool". HTTP only; stdio has no equivalent.
 
 ### 4. Agent evals — the quality gate
 
@@ -81,28 +101,40 @@ overlap detection to CI so a future edit can't silently re-collide two tools.
 
 ### 6. Regression gates in CI
 
-Every tool-handler or description change runs: build, conformance (or a
-scripted Inspector CLI pass), the eval suite (fail under threshold), schema
-snapshot diff (breaking-change alarm), plus the stdio-hygiene and security
-checks the sibling skills provide. A failing eval blocks merge exactly like a
-failing unit test.
+Every tool-handler or description change runs: build, in-memory tests, the Inspector
+CLI pass, the conformance scenarios above, the eval suite (fail under threshold), a
+surface snapshot diff (breaking-change and drift alarm), plus the stdio-hygiene and
+security checks the sibling skills provide. The snapshot is one command:
+
+```bash
+npx @modelcontextprotocol/inspector@2 --cli node dist/index.js --method tools/list --format json \
+  | jq -S .result.tools > tools.snapshot.json
+git diff --exit-code tools.snapshot.json
+```
+
+A failing eval blocks merge exactly like a failing unit test.
 
 ### 7. Load test remote servers
 
-Drive realistic `tools/call` POSTs at the MCP endpoint (headers matter:
-`Content-Type: application/json`, `Accept: application/json, text/event-stream`)
-with a representative tool mix; thresholds fail the run (e.g. error rate <1%,
-p95 < 500ms); include one expensive tool and watch sessions/auth under
-concurrency. k6 template in `references/agent-evals.md`.
+```bash
+npx @modelcontextprotocol/inspector@2 --cli https://staging.example.com/mcp --transport http \
+  --protocol-era modern --method tools/call --tool-name orders_search --tool-arg email=load@example.com \
+  --load --load-concurrency 50 --load-duration 60 --load-max-error-rate 0.01 --load-max-p95 500
+```
+
+Exit `10` = a threshold was breached. Use `--load-scenario` for a weighted tool mix that
+includes one expensive tool. For k6 or another generator, send the full set of protocol
+headers and `_meta`, or the run measures the 2025 path or nothing but 400s: template in
+`references/agent-evals.md`. Never against production without the owner's go-ahead, and
+never with a tool that writes or spends money.
 
 ## Output spec
 
-A tested server: Inspector pass over every primitive incl. error/empty paths;
-conformance suite green (failures triaged in writing); an eval suite of ~10
-verified questions with a baseline accuracy report (accuracy, tool calls,
-tokens) and at least one transcript-driven improvement cycle completed; CI
-running build + conformance + evals + schema diff; load-test thresholds for
-remote deployments.
+A tested server: Inspector pass over every primitive incl. error/empty paths, in each
+protocol era it serves; the fixture-free conformance scenarios green; an eval suite of
+~10 verified questions with a baseline accuracy report (accuracy, tool calls, tokens) and
+at least one transcript-driven improvement cycle completed; CI running build + Inspector +
+conformance + evals + surface diff; load-test thresholds for remote deployments.
 
 ## Gotchas
 
@@ -118,12 +150,14 @@ remote deployments.
   `mcp-server-security`), run against fixtures.
 - Model upgrades shift selection behavior — re-run selection evals when the
   client's default model changes, not just when your code changes.
+- The Inspector launches whatever command you give it with your permissions, and
+  versions before 0.14.1 (CVE-2025-49596) let a web page do the same. Stay on 2.x.
 
 ## Pointers
 
 - `references/agent-evals.md` — question requirements + creation process,
   worked good/bad examples, harness design (agent loop, scoring, report),
-  selection-eval format, k6 load-test template, conformance/Inspector CLI
-  reference.
+  selection-eval format, k6 load-test template, command reference. Read it before
+  writing an eval suite.
 - `scripts/lint_eval_suite.py` — deterministic eval-suite linter (counts,
   duplicates, stability heuristics, answer-leak check).

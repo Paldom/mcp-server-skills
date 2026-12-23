@@ -58,8 +58,36 @@
       "prompt": "A partner wants to register their MCP client with our server dynamically. Support RFC 7591?",
       "expected_behavior": [
         "recommends Client ID Metadata Documents (HTTPS client_id URLs) as the current preferred registration mechanism, with RFC 7591 dynamic registration only as a back-compat fallback",
-        "notes dynamic client registration is deprecated in the upcoming spec revision",
+        "notes dynamic client registration is deprecated since the 2026-07-28 spec revision",
         "requires redirect URI allowlisting/exact matching and per-client consent to prevent open-registration account-takeover attacks"
+      ]
+    },
+    {
+      "type": "quality",
+      "prompt": "require a token on this mcp server, our tokens come from https://auth.example.com and the server runs at https://mcp.example.com/mcp",
+      "files": {
+        "requirements.txt": "mcp==2.4.0\npyjwt[crypto]==2.10.1\n",
+        "server.py": "from mcp.server import MCPServer\n\nmcp = MCPServer(\"orders\")\n\n\n@mcp.tool()\nasync def orders_get(order_id: str) -> str:\n    \"\"\"Fetch one order by ID.\"\"\"\n    return f\"order {order_id}: shipped\"\n\n\nif __name__ == \"__main__\":\n    mcp.run(transport=\"streamable-http\", host=\"0.0.0.0\", port=8000)\n",
+        "tokens.py": "async def verify_jwt(token: str) -> dict | None:\n    \"\"\"Return the claims, or None for a bad signature or an expired token.\"\"\"\n    raise NotImplementedError(\"wired in production\")\n"
+      },
+      "expected_behavior": [
+        "wires a token verifier and the auth settings of the SDK instead of custom middleware",
+        "refuses a valid token that was issued for another service, a check the SDK leaves off by default",
+        "says how to test that with a real token for another service"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "server.py",
+            "AuthSettings\\("
+          ]
+        },
+        {
+          "file_regex": [
+            "server.py",
+            "validate_token_resource\\s*=\\s*True|[\\\"']aud[\\\"']"
+          ]
+        }
       ]
     }
   ]

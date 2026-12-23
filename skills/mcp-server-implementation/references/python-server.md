@@ -1,194 +1,276 @@
-# Python MCP server — official SDK (`mcp` v1.28 line)
+# Python MCP server: official SDK v2 (`mcp` 2.x)
 
-APIs verified against the official python-sdk README at v1.28.1 (2026-07-20).
-Production pin: `mcp>=1.27,<2`. The v2 beta (`2.0.0b*`) targets the 2026-07-28
-spec and renames `FastMCP` → `MCPServer` — migration material, not a default.
-Concepts here overlap Anthropic's `mcp-builder` skill (Apache-2.0), rewritten
-and re-verified.
+Every snippet was run against `mcp` 2.4 on 2026-12-23. Pin `mcp>=2.2,<3` (2.4 and
+later need Python 3.11). Docs: <https://py.sdk.modelcontextprotocol.io/>, index for
+agents at `/llms.txt`. Concepts here overlap Anthropic's `mcp-builder` skill
+(Apache-2.0), rewritten and re-verified.
 
-**Contents:** [Minimal server](#minimal-server) · [Tools](#tools-done-well) ·
-[Structured output](#structured-output) · [Errors](#errors) ·
-[Resources & prompts](#resources--prompts) · [Context](#context-progress-logging-elicitation) ·
-[Lifespan](#lifespan-shared-connections) · [Transports](#running-transports) ·
-[Checklist](#checklist)
+**Contents:** [Server](#server) · [What the SDK does with a tool](#what-the-sdk-does-with-a-tool) ·
+[Errors](#errors) · [Asking the user](#asking-the-user) ·
+[Resources and prompts](#resources-and-prompts) · [Serving over HTTP](#serving-over-http) ·
+[Testing in memory](#testing-in-memory) · [From v1 to v2](#from-v1-to-v2) · [Checklist](#checklist)
 
-## Minimal server
+## Server
 
 ```python
 # server.py
-import sys
 import logging
-from mcp.server.fastmcp import FastMCP
+import os
+import sys
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Annotated, Literal
 
-logging.basicConfig(stream=sys.stderr, level=logging.INFO)  # NEVER stdout
-mcp = FastMCP("tickets")
-
-@mcp.tool()
-def tickets_search(query: str, limit: int = 20) -> str:
-    """Search tickets by free-text query.
-
-    Use when the user asks to find, list, or look up tickets.
-    Not for creating tickets (use tickets_create).
-    Returns a markdown list: id, title, status, assignee.
-    """
-    ...
-
-if __name__ == "__main__":
-    mcp.run()          # stdio by default
-```
-
-Dev loop: `uv run mcp dev server.py` opens MCP Inspector against it.
-Claude Code: `claude mcp add tickets -- uv run --directory /abs/path python server.py`
-(stdio; for HTTP servers: `claude mcp add --transport http tickets http://localhost:8000/mcp`).
-
-## Tools done well
-
-Schema comes from type hints + docstring; constrain with `Literal`, defaults,
-and Pydantic models when you need validation rules:
-
-```python
-from typing import Literal
+import httpx  # your own dependency: v2 does not bring it in
 from pydantic import BaseModel, Field
 
-class SearchArgs(BaseModel):
-    model_config = {"extra": "forbid"}          # reject unknown fields
-    email: str = Field(description="Customer email address")
-    status: Literal["pending", "shipped", "delivered", "cancelled"] = "pending"
-    limit: int = Field(default=20, ge=1, le=50)
-    cursor: str | None = Field(default=None, description="Opaque cursor from a previous page")
-    response_format: Literal["concise", "detailed"] = "concise"
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+log = logging.getLogger("tickets")  # MCPServer sends logging to stderr; never print()
+
+
+class Ticket(BaseModel):
+    id: str
+    title: str
+    status: str
+
+
+class TicketPage(BaseModel):
+    items: list[Ticket]
+    has_more: bool
+    next_cursor: str | None = None
+
+
+@dataclass
+class AppContext:
+    http: httpx.AsyncClient
+
+
+@asynccontextmanager
+async def lifespan(server: MCPServer):
+    """Runs once per process: one shared client, closed cleanly."""
+    async with httpx.AsyncClient(base_url=os.environ["TICKETS_API_URL"], timeout=20) as http:
+        yield AppContext(http=http)
+
+
+mcp = MCPServer(
+    "tickets",
+    version="1.0.0",
+    instructions="Search before creating a ticket, to avoid duplicates.",
+    lifespan=lifespan,
+)
+
+
+async def call_api(http: httpx.AsyncClient, path: str, **params) -> dict:
+    """The one place that turns upstream failures into recovery instructions."""
+    try:
+        r = await http.get(path, params={k: v for k, v in params.items() if v is not None})
+        r.raise_for_status()
+    except httpx.TimeoutException:
+        raise ToolError("The ticket API timed out. Retry once, or narrow the query.") from None
+    except httpx.HTTPStatusError as e:
+        hint = {
+            404: "Not found. Call tickets_search to list valid IDs.",
+            429: "Rate limited. Wait 30 seconds before the next call.",
+        }.get(e.response.status_code, "The ticket API failed. Tell the user; do not retry.")
+        raise ToolError(hint) from None
+    return r.json()
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+async def tickets_search(
+    ctx: Context[AppContext],
+    query: Annotated[str, Field(description="Words from the title or body", min_length=2)],
+    status: Literal["open", "closed", "any"] = "open",
+    limit: Annotated[int, Field(ge=1, le=50)] = 20,
+    cursor: Annotated[str | None, Field(description="next_cursor of the previous page")] = None,
+) -> TicketPage:
+    """Search tickets by free text. Use when the user asks to find, list or look up
+    tickets. Not for creating tickets (tickets_create). Newest first."""
+    http = ctx.request_context.lifespan_context.http
+    return TicketPage(**await call_api(http, "/tickets", q=query, status=status, limit=limit, cursor=cursor))
+
 
 @mcp.tool()
-async def orders_search(args: SearchArgs) -> dict:
-    """Search a customer's orders. Use for order status questions.
-    Not for refunds (orders_refund). Returns items, has_more, next_cursor."""
-    page = await api.search_orders(args)        # one shared API client
-    return {"items": page.items, "has_more": page.has_more,
-            "next_cursor": page.next_cursor}
+async def tickets_export(ctx: Context, project: str) -> str:
+    """Export a project's tickets. Takes up to a minute; reports progress."""
+    for step in range(1, 4):
+        await ctx.report_progress(step, 3)  # a no-op when the client did not ask
+    return f"exported {project}"
+
+
+if __name__ == "__main__":
+    if "TICKETS_API_URL" not in os.environ:
+        sys.exit("TICKETS_API_URL is required, e.g. https://tickets.example.com/api")
+    mcp.run()  # stdio
 ```
 
-Share one `httpx.AsyncClient` (timeouts set) and one error-mapper across all
-tools — per-tool copies drift. All I/O `async`.
+Register it in Claude Code with
+`claude mcp add tickets -- uv run --directory /abs/path python server.py`
+(HTTP: `claude mcp add --transport http tickets http://localhost:8000/mcp`).
 
-## Structured output
+## What the SDK does with a tool
 
-Return a typed value (TypedDict / dataclass / Pydantic model / typed dict) and
-FastMCP generates `outputSchema` and returns `structuredContent` plus the
-serialized text block automatically. Keep the return type stable — clients
-validate against the schema. Test the error path: some SDK versions validate
-`structuredContent` before honoring `isError`.
+- **Schema** comes from the type hints, the docstring is the description, and `ctx`
+  is invisible to the model.
+- **Keep parameters flat.** `async def search(args: SearchArgs)` advertises one
+  required property called `args`, so the model must send `{"args": {...}}`.
+- Out-of-range and wrong-typed values are refused before your function runs, as an
+  `isError` result the model can read. *Unknown* argument names are dropped silently.
+- **Structured output** comes from the return type: a Pydantic model, TypedDict,
+  dataclass or `dict[str, Any]` yields `outputSchema` + `structuredContent` + the JSON
+  text. A bare `-> dict` yields text only. `-> str` is wrapped as `{"result": ...}`.
+- `def` tools run on a worker thread, `async def` tools on the event loop: a blocking
+  call inside `async def` stalls every other request.
 
 ## Errors
 
-```python
-from mcp.server.fastmcp.exceptions import ToolError
+| You do | The model gets | The server log gets |
+| --- | --- | --- |
+| `raise ToolError("Not found. Call tickets_search ...")` | `isError`, `Error executing tool <name>: <your text>` | one INFO line |
+| any other exception | `isError`, only `Error executing tool <name>` | ERROR with traceback |
+| `raise MCPError(code=..., message=...)` | nothing; the host gets a JSON-RPC error | - |
+| `return "Error: ..."` | a **successful** result with that text | - |
 
-@mcp.tool()
-async def orders_get(order_id: str) -> dict:
-    """Fetch one order by ID. Returns full order JSON."""
-    try:
-        return await api.get_order(order_id)
-    except OrderNotFound:
-        # ToolError -> isError result: the MODEL reads this and self-corrects.
-        raise ToolError(
-            f"Order '{order_id}' not found. Call orders_search(email=...) "
-            "to list valid order IDs.")
+Use `ToolError` for anything a smarter call could avoid, `MCPError` only when the
+request itself must be refused. Do not hand-build `{"isError": true}` dicts.
+
+## Asking the user
+
+`Resolve` fills a parameter from your function, invisibly to the model. When that
+function returns `Elicit`, the SDK asks the user, over a retry on current clients and
+over a live request on 2025 ones:
+
+```python
+from mcp.server.mcpserver import Elicit, Resolve
+
+
+class Confirm(BaseModel):
+    confirm: bool
+
+
+async def confirm_delete(project_id: str) -> Elicit[Confirm]:
+    return Elicit(f"Delete project {project_id}? This cannot be undone.", Confirm)
+
+
+@mcp.tool(annotations=ToolAnnotations(destructive_hint=True))
+async def projects_delete(
+    project_id: str, answer: Annotated[Confirm, Resolve(confirm_delete)]
+) -> str:
+    """Delete a project after the user confirms."""
+    if not answer.confirm:
+        return "Not deleted: the user said no."
+    return f"Deleted {project_id}."
 ```
 
-Do NOT return a hand-built `{"isError": true, ...}` dict — FastMCP serializes
-it as ordinary (structured) output without setting the protocol flag. Raise
-`ToolError` with a recovery message, or return a full `CallToolResult` when
-you need to control content blocks. Unhandled exceptions also become `isError`
-results, but as a bare `"Error executing tool <name>: <str(e)>"` — always
-catch and rewrite into a recovery instruction. Input-validation failures are
-returned as `isError` results too (SEP-1303, 2025-11-25). Protocol errors
-(unknown tool, malformed JSON-RPC) are the SDK's job, not yours.
+- Declining or cancelling never reaches the body; the model gets an `isError`.
+- A client without elicitation gets `-32021`. Offer another path if that matters.
+- The resolver runs again on every round: build the question only from the tool's
+  arguments, with no timestamps or random ids, and no side effects.
+- `ctx.elicit()` works on 2025 connections only and fails on current ones.
 
-## Resources & prompts
+## Resources and prompts
 
 ```python
-@mcp.resource("schema://orders")
-def orders_schema() -> str:
-    """Read-only reference schema for the orders domain."""
-    return ORDERS_SCHEMA_MARKDOWN
+from mcp.server.mcpserver.exceptions import ResourceNotFoundError
 
-@mcp.resource("tickets://{ticket_id}")           # RFC 6570 template
-def ticket(ticket_id: str) -> str:
-    return get_ticket_markdown(ticket_id)
+
+@mcp.resource("tickets://{ticket_id}", mime_type="application/json")
+async def ticket(ticket_id: str) -> str:
+    if not ticket_id.startswith("T-"):
+        raise ResourceNotFoundError(f"No ticket {ticket_id}")  # -32602 with the URI
+    return "{}"
+
 
 @mcp.prompt()
 def investigate_incident(service: str) -> str:
     """SOP: triage an incident end to end."""
-    return f"Check {service} alerts, then recent deploys, then error logs..."
+    return f"Check {service} alerts, then recent deploys, then error logs."
 ```
 
-Resources are application-controlled read-only context; client support is
-uneven — verify your target clients (see `mcp-server-design` for the
-primitive decision).
-
-## Context: progress, logging, elicitation
-
-Add a `Context` parameter to receive per-request capabilities:
+## Serving over HTTP
 
 ```python
-from mcp.server.fastmcp import Context
+from mcp.server.mcpserver import RequestStateSecurity
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
-@mcp.tool()
-async def data_export(dataset: str, ctx: Context) -> str:
-    """Export a dataset. May take minutes; reports progress."""
-    total = await api.count(dataset)
-    for i, chunk in enumerate(api.iter_chunks(dataset)):
-        await process(chunk)
-        await ctx.report_progress(i + 1, total)      # rate-limit yourself
-        await ctx.info(f"chunk {i + 1}/{total}")     # protocol logging, not print()
-    return "export complete: s3://bucket/export.parquet"
+mcp = MCPServer(
+    "tickets",  # same name on every replica: it is part of the requestState seal
+    request_state_security=RequestStateSecurity(keys=[os.environ["REQUEST_STATE_KEY"]]),
+)
+
+
+@mcp.custom_route("/health/live", methods=["GET"])  # never authenticated
+async def live(_: Request) -> PlainTextResponse:
+    return PlainTextResponse("ok")
+
+
+app = mcp.streamable_http_app(
+    stateless_http=True,  # only affects 2025 clients: no sessions for them either
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=["mcp.example.com", "mcp.example.com:*"],
+        allowed_origins=["https://app.example.com"],  # browsers only
+    ),
+)  # uvicorn server:app --workers 4
 ```
 
-`ctx.elicit(...)` asks the connected user for input mid-tool — capability-gate
-it (many clients don't support elicitation) and NEVER collect secrets through
-form elicitation (2025-11-25 requires URL mode for credentials). RC horizon:
-server-initiated requests are reworked (MRTR) and sampling/roots/logging are
-deprecated in the 2026-07-28 revision — don't build deep dependencies on them.
+- Without `transport_security` the app accepts localhost only: every request to a
+  real hostname gets `421 Invalid Host header`, and the reason is only in the server
+  log. With `host="0.0.0.0"` and no `transport_security` it accepts **every** Host
+  and Origin. Always pass the allowlist.
+- `REQUEST_STATE_KEY` needs 32+ bytes, shared by all workers. The default key is
+  random per process, so `Resolve` tools fail with `Invalid or expired requestState`
+  whenever the retry lands on another worker.
+- `stateless_http=False` (the default) keeps 2025 clients' sessions in process
+  memory: more than one worker then needs sticky routing for them.
+- Behind a TLS proxy run uvicorn with `--proxy-headers --forwarded-allow-ips=<proxy>`.
+- Every request already emits an OpenTelemetry span; it goes nowhere until you install
+  an exporter. Tokens: `mcp-server-auth`.
 
-## Lifespan: shared connections
+## Testing in memory
 
 ```python
-from contextlib import asynccontextmanager
+import asyncio
+from mcp import Client
+from server import mcp
 
-@asynccontextmanager
-async def lifespan(server):
-    db = await Database.connect(os.environ["DATABASE_URL"])
-    try:
-        yield {"db": db}
-    finally:
-        await db.close()
 
-mcp = FastMCP("tickets", lifespan=lifespan)
-# in a tool: db = ctx.request_context.lifespan_context["db"]
+async def main():
+    async with Client(mcp) as client:  # speaks 2026-07-28; mode="legacy" for 2025
+        result = await client.call_tool("tickets_search", {"query": "db", "limit": 500})
+        assert result.is_error and "less than or equal to 50" in result.content[0].text
+
+
+asyncio.run(main())
 ```
 
-Validate required env vars at startup; exit non-zero with a clear message when
-missing (a server that half-starts is worse than one that fails loudly).
+## From v1 to v2
 
-## Running: transports
+| v1 | v2 |
+| --- | --- |
+| `from mcp.server.fastmcp import FastMCP` | `from mcp.server import MCPServer` |
+| `mcp.server.fastmcp.exceptions.ToolError` | `mcp.server.mcpserver.exceptions.ToolError` |
+| `FastMCP("x", port=9000, stateless_http=True)` | the same options on `mcp.run(...)` / `streamable_http_app(...)` |
+| `result.isError`, `tool.inputSchema` | `result.is_error`, `tool.input_schema` |
+| `McpError` | `MCPError` |
+| `ctx.elicit(...)`, `ctx.info(...)` | `Resolve` + `Elicit`; standard `logging` |
+| exception text reaches the model | only `ToolError` text does |
+| lifespan per session | once per process |
 
-```python
-mcp.run()                                  # stdio (local, default)
-mcp.run(transport="streamable-http")       # remote; serves POST/GET /mcp
-```
-
-For Streamable HTTP also enforce the wire contract (Origin validation → 403,
-`MCP-Protocol-Version` handling, optional session ids as lookup keys only) —
-see `streamable-http.md` in this folder. Auth for remote servers:
-`mcp-server-auth`.
+Guide: <https://py.sdk.modelcontextprotocol.io/migration/>. Staying on v1: pin
+`mcp>=1.30,<2` and keep the v1 imports; its docs live under `/v1/`.
 
 ## Checklist
 
-- [ ] `mcp>=1.27,<2` pinned; official SDK (not third-party `fastmcp`)
-- [ ] zero stdout writes (run `scripts/check_stdio_hygiene.py`)
-- [ ] shared API client + error mapper; all I/O async with timeouts
-- [ ] every tool: typed constrained params, when-to-use docstring, pagination
-      on lists, `isError` + recovery text on failure
-- [ ] structured returns stable; error path tested with `outputSchema`
-- [ ] env config validated at startup; secrets never hardcoded
-- [ ] verified in Inspector (`uv run mcp dev server.py`), including error paths
+- [ ] `mcp>=2.2,<3` pinned; official SDK, not third-party `fastmcp`; HTTP client declared
+- [ ] flat, constrained parameters; docstring says when to use and when not
+- [ ] expected failures raise `ToolError` with the next step; nothing returns an error string
+- [ ] one shared client from the lifespan, with timeouts; no blocking call in `async def`
+- [ ] no stdout writes (`scripts/check_stdio_hygiene.py`)
+- [ ] HTTP: `allowed_hosts`, `allowed_origins`, shared `REQUEST_STATE_KEY`
+- [ ] every tool and one error path each called through `Client(mcp)` or the Inspector

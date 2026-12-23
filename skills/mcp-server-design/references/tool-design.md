@@ -1,6 +1,6 @@
 # MCP tool-surface design — evidence and worked examples
 
-Verified against primary sources 2026-07-20; spec revision 2025-11-25.
+Verified against primary sources 2026-12-23; spec revision 2026-07-28.
 Portions synthesize concepts also taught by Anthropic's `mcp-builder` skill
 (github.com/anthropics/skills, Apache-2.0) — rewritten and re-verified here.
 
@@ -21,13 +21,15 @@ Portions synthesize concepts also taught by Anthropic's `mcp-builder` skill
 - **Tool count degrades selection accuracy.** Loading a full GitHub server vs a
   focused set dropped selection accuracy ~24 points in one benchmark; a
   five-plus-ten-server telemetry study put weaker models below 90% accuracy at
-  10–15 active tools. Treat every published cliff number as directional — the
-  robust finding is the slope, not the threshold.
-- **~350 tokens per tool definition**, injected every turn. 50 tools ≈ 17.5k
-  tokens before the user types a word.
-- **Descriptions are measurably bad in the wild**: an audit of 856 deployed
-  tools across 103 servers found 56% fail to state their purpose clearly and 89%
-  lack when-to-use guidance (arXiv:2602.14878).
+  10–15 active tools. Anthropic puts the point where Claude's selection degrades at
+  30–50 available tools across all servers. Treat every published cliff number as
+  directional — the robust finding is the slope, not the threshold.
+- **~350 tokens per tool definition** wherever the client loads them all: 50 tools
+  ≈ 17.5k tokens before the user types a word.
+- **Descriptions are measurably bad in the wild, and rewriting is not free**: an
+  audit of 856 deployed tools across 103 servers found that 56% fail to state their
+  purpose clearly. Completing every component raised task success by a median 5.85
+  points, but took 67% more steps and regressed 16.7% of cases (arXiv:2602.14878).
 - **Real consolidations**: GitHub Copilot 40→13 tools; Block rebuilt its Linear
   server three times, landing on 2 tools.
 
@@ -118,13 +120,15 @@ Server naming (distinct from tool naming): generic, versionless —
 `{service}_mcp` (Python) / `{service}-mcp-server` (Node); registry namespace
 rules live in `mcp-server-deployment`.
 
-Rules (spec 2025-11-25):
+Rules (spec 2026-07-28):
 
 - `inputSchema` MUST be a valid JSON Schema object, never null; dialect defaults
   to **2020-12** when `$schema` is absent. No-parameter tools:
   `{"type": "object", "additionalProperties": false}`.
 - Reject unknown fields (`additionalProperties: false` / Zod `.strict()` /
   Pydantic `extra="forbid"`) when you mean to be strict.
+- `inputSchema` and `outputSchema` may use any 2020-12 keyword, composition included;
+  that is permission, not advice. Clients never fetch a remote `$ref`, so inline it.
 - Same concept ⇒ same name in every tool (`user_id` everywhere; never mix with
   `accountId`). Reconciliation costs tokens and breaks weaker models.
 - Declare `outputSchema` where the return is structured; mechanics of
@@ -143,7 +147,12 @@ Every list-returning tool:
 | `next_cursor` | out | present iff `has_more` |
 
 Protocol list operations (`tools/list`, `resources/list`, `prompts/list`) use
-cursor pagination natively (`params.cursor` → `nextCursor`).
+cursor pagination natively (`params.cursor` → `nextCursor`). Return them in a stable
+order: clients cache the list, and a reshuffled one breaks the model's prompt cache.
+
+Handles for state across calls (`basket_id`, `job_id`): random and opaque, checked
+against the caller on every use, lifetime stated in the creating tool's description,
+and an unknown or expired one answered with a tool error that says how to get a new one.
 
 Response shaping:
 
@@ -151,9 +160,9 @@ Response shaping:
   measured ~2/3 token reduction on its Slack server example.
 - Return names alongside IDs (`"Jane Doe (usr_123)"`); models hallucinate less
   when follow-up parameters are human-readable.
-- Truncate oversized payloads explicitly, stating how to fetch the remainder;
-  a common client-side cap is ~25k tokens per tool response (Claude Code
-  default — product fact, verify current value when load-bearing).
+- Shrink oversized payloads by returning fewer items and a cursor, so the JSON stays
+  valid and the cursor points at the first item left out. Claude Code allows 25,000
+  tokens per tool result by default (`MAX_MCP_OUTPUT_TOKENS`) and warns above 10,000.
 
 ## Annotations
 
@@ -176,12 +185,12 @@ Errors are read by the model. Pattern: **state the problem + the recovery step**
 | --- | --- |
 | `Error 500` | `Search index temporarily unavailable. Retry in ~30s, or use orders_get(order_id) for a direct lookup.` |
 | `Unauthorized` | `Token lacks scope "orders:read". Ask the user to re-authorize with that scope.` |
-| `Invalid input` | `departure_date must be in the future (today is 2026-07-20). Format: YYYY-MM-DD.` |
+| `Invalid input` | `departure_date must be in the future (today is 2026-12-23). Format: YYYY-MM-DD.` |
 | stack trace | never — leaks internals and burns context |
 
-Since 2025-11-25 (SEP-1303), input-validation failures should be returned as
-tool execution errors (`isError: true`) rather than protocol errors so the model
-can read and self-correct. Wire mechanics: `mcp-server-implementation`.
+Input-validation failures are tool execution errors (`isError: true`), not protocol
+errors, so the model can read them and self-correct (SEP-1303). Wire mechanics:
+`mcp-server-implementation`.
 
 ## Advanced patterns
 
@@ -191,8 +200,7 @@ Use when the basic budget/consolidation rules aren't enough:
   into opt-in toolsets so clients load only what a session needs.
 - **Progressive discovery** — a `tool_search` meta-tool (or client-side deferred
   loading) retrieves tool definitions on demand instead of loading all upfront;
-  Anthropic shipped deferred-loading infrastructure supporting catalogs up to
-  ~10k tools with top-5 retrieval.
+  Anthropic's API defers up to 10,000 tools and returns 5 per search by default.
 - **HATEOAS navigator** — one `api_navigate(href, method, body)` tool over a
   hypermedia API whose `_links` gate valid next actions by resource state;
   collapses N tools to 1 and makes invalid transitions structurally impossible.
@@ -204,12 +212,15 @@ Use when the basic budget/consolidation rules aren't enough:
 
 ## Sources
 
-Primary, verified 2026-07-20:
+Primary, verified 2026-12-23:
 
-- Tools spec + naming (SEP-986): <https://modelcontextprotocol.io/specification/2025-11-25/server/tools>
-- Prompts / resources spec: <https://modelcontextprotocol.io/specification/2025-11-25/server/prompts>, <https://modelcontextprotocol.io/specification/2025-11-25/server/resources>
-- Changelog (2025-11-25 incl. SEP-1303, SEP-1613 JSON Schema 2020-12): <https://modelcontextprotocol.io/specification/2025-11-25/changelog>
-- Anthropic engineering — writing effective tools, code execution with MCP: <https://www.anthropic.com/engineering>
+- Tools spec, naming (SEP-986), stateful tools: <https://modelcontextprotocol.io/specification/2026-07-28/server/tools>
+- Prompts / resources spec: <https://modelcontextprotocol.io/specification/2026-07-28/server/prompts>, <https://modelcontextprotocol.io/specification/2026-07-28/server/resources>
+- What changed since 2025-11-25: <https://modelcontextprotocol.io/specification/2026-07-28/changelog>
+- Which clients support which extension: <https://modelcontextprotocol.io/extensions/client-matrix>
+- Anthropic engineering — writing effective tools: <https://www.anthropic.com/engineering/writing-tools-for-agents>
+- Tool search and its limits: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+- Claude Code output limits: <https://code.claude.com/docs/en/mcp>
 - AWS Labs design guidelines: <https://github.com/awslabs/mcp/blob/main/DESIGN_GUIDELINES.md>
 - Description-quality audit: <https://arxiv.org/abs/2602.14878>
 - Practitioner syntheses (secondary; directional numbers): philschmid.de/mcp-best-practices, Block/GitHub engineering posts.

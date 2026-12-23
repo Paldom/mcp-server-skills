@@ -11,7 +11,7 @@ descriptions say. This is the highest-leverage phase: most bad MCP servers fail
 here, not in code. The failure this skill fixes: 1:1 API-wrapped, over-tooled,
 under-described servers that tank agent tool-selection accuracy and burn context.
 
-Facts below target MCP spec revision **2025-11-25** (current as of 2026-07-20).
+Facts below target MCP spec revision **2026-07-28** (current as of 2026-12-23).
 
 ## When NOT to use
 
@@ -49,10 +49,12 @@ multiplies round-trips, tokens, and hallucinated parameters. If a workflow needs
 
 ### 3. Enforce a tool budget
 
-Tool definitions are injected into the model's context every turn (~350
-tokens/tool) and selection accuracy degrades as the catalog grows — production
-teams converge on **5–15 tools per server** (heuristic, not spec law; weaker
-models degrade earlier). Real fixes went 40→13 tools (GitHub Copilot) and 3
+Tool definitions sit in the model's context (~350 tokens/tool) and selection
+accuracy degrades as the catalog grows — production teams converge on **5–15
+tools per server** (heuristic, not spec law; weaker models degrade earlier). Some
+clients, Claude Code by default, load definitions on demand through a tool search;
+names and descriptions then decide whether a tool is found at all, so they matter
+more, not less. Real fixes went 40→13 tools (GitHub Copilot) and 3
 rebuilds→2 tools (Block's Linear server). Need more? Split by **domain**,
 **permission level** (read vs write), or **performance profile** — never by API
 resource. Run `scripts/lint_tool_surface.py` (below) to gate the count and names.
@@ -69,13 +71,20 @@ Control-model test — *who decides when it happens?*
 
 Don't cram workflow instructions into tool descriptions when a prompt is the
 right home, and don't model pure reference data as a parameterless tool without
-considering a resource first.
+considering a resource first. An interactive picker, chart or form in the chat is
+the MCP Apps extension: name the target clients that support it, and keep a text
+result for the rest.
+
+**State across calls** (a basket, an open transaction, a long job) has no
+protocol-level home: the spec has no sessions. Design an explicit handle — one tool
+returns `basket_id`, later tools take it — and state its lifetime in the creating
+tool's description ("baskets expire after 24 hours") so the model can plan.
 
 ### 5. Name tools per current spec guidance
 
 `{service}_{action}_{resource}` in `snake_case`: `slack_send_message`,
-`tickets_search`, `sentry_get_error_details`. Spec (SEP-986, 2025-11-25): 1–128
-chars, case-sensitive, only `A-Za-z0-9_-.`, unique per server. The service
+`tickets_search`, `sentry_get_error_details`. Spec (SEP-986): 1–128 chars,
+case-sensitive, only `A-Za-z0-9_-.`, unique per server. The service
 prefix prevents collisions when several servers are active. Verb-first actions;
 no spaces/brackets (some clients won't surface the tool at all).
 
@@ -101,8 +110,8 @@ and `accountId` there).
   responses cut tokens ~2/3 in Anthropic's Slack example.
 - Prefer **human-readable identifiers** (names alongside IDs) — resolving opaque
   UUIDs to names measurably reduces hallucinated follow-up parameters.
-- Cap response size (~25k tokens is a common client-side cap) and tell the agent
-  how to get the rest (offset/filter), don't truncate silently.
+- Cap response size (Claude Code allows 25k tokens per result by default) by returning
+  **fewer items** plus a cursor, never by cutting text; say how to get the rest.
 
 ### 8. Write errors as recovery instructions
 
@@ -130,6 +139,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lint_tool_surface.py" tools.json
 
 Checks names (spec regex + snake_case + shared prefix), tool count, description
 quality floors, schema flatness/enums. Non-zero exit = fix before implementing.
+Reviewing a server that already runs? Save its real surface first and lint that:
+
+```bash
+npx @modelcontextprotocol/inspector@2 --cli node dist/index.js --method tools/list --format json > tools.json
+```
 
 ## Output spec
 
@@ -149,10 +163,14 @@ questions for evaluation. Hand off to `mcp-server-implementation` to code it.
   them must name its target clients or fall back to tools.
 - Don't design around a single model: schemas that only a frontier model can
   navigate fail on the weakest client that connects.
-- A 2026-07-28 spec revision (release candidate at authoring time) reshapes
-  transports/lifecycle but does **not** change these surface-design rules;
-  verify naming guidance at <https://modelcontextprotocol.io/specification> if
-  months have passed.
+- **Longer descriptions are not automatically better.** Filling in every component
+  raised task success by a median 5.9 points in one study, but also took 67% more
+  steps and made 1 case in 6 worse. Fix the ambiguity you saw, then measure
+  (`mcp-server-testing`).
+- `tools/list` must not vary per connection. Showing different tools to different
+  callers is fine only when it follows from their authorization.
+- If months have passed, check the naming guidance at
+  <https://modelcontextprotocol.io/specification/latest>.
 
 ## Pointers
 

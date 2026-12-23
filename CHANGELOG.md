@@ -7,6 +7,73 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+All six skills now target MCP spec revision 2026-07-28 and the v2 SDKs (TypeScript
+`@modelcontextprotocol/server`, Python `mcp` 2.x), which replaced the versions they were
+written for. Servers that must stay on v1 are covered too.
+
+### Added
+- `mcp-server-implementation`: how to choose between SDK v2 and v1, a v1 to v2 map for each
+  language, asking the user mid-call without a server-to-client request, state across calls
+  without sessions, and what clients on 2025 revisions still need.
+- `mcp-server-auth`: working token-check code for both SDKs, the discovery fields that
+  Microsoft Entra, Auth0 and GitHub publish differently, and a test for tokens meant for
+  another service.
+- `mcp-server-security`: state-handle hijacking, tampered `requestState`, answers delivered to
+  the wrong client, and DNS rebinding.
+- `mcp-server-testing`: Inspector CLI commands with their exit codes, testing in both protocol
+  eras, load tests with the Inspector, a one-command snapshot of the tool surface.
+- `mcp-server-deployment`: ownership markers and version rules per package type, publishing from
+  CI, and a stop before the permanent `publish` step.
+- Every bundled script has a `--self-test`. `lint_tool_surface.py` also reads a saved
+  `tools/list` response, so a running server can be linted.
+- Graded quality cases for all six skills.
+
+### Changed
+- Code samples are for SDK v2, and each was run before it was included.
+- Telemetry follows the OpenTelemetry conventions for MCP that the SDKs emit, instead of
+  names of our own.
+- The conformance suite is used with the scenarios a product server can pass. Most of the others
+  call test tools that only SDK fixtures have, so the earlier "suite green" goal was out of
+  reach for a correct server.
+- README rewritten: what each skill is for, what you get, where code from memory goes wrong.
+- Reviewer notes in the eval files that described the previous spec and SDKs were updated.
+- skillskit 0.4 tooling: live evals against a real agent and stricter checks.
+- `docs/setup-prompt.md` uses the v2 SDKs and no longer publishes to the registry on its own.
+
+### Fixed
+- `check_stdio_hygiene.py` reported "OK" without scanning anything when the path held a folder
+  named `build` or `dist`, or was a single file. It flagged correct Python (multi-line
+  `print(..., file=sys.stderr)`, docstrings, a default `logging.basicConfig`) and missed
+  `StreamHandler(sys.stdout)`, `console.dir` and `.mts` files.
+- `check_auth_endpoints.py` failed correct servers: it missed lower-case `www-authenticate`
+  headers, as Python servers send them, authorization servers with a path such as GitHub's,
+  metadata served only at the URL in the challenge, and servers whose bot filter refuses
+  Python's default user agent.
+- `check_server_json.py` refused valid manifests (GitHub owners with capitals, Docker and MCPB
+  packages) and passed ones the registry rejects (long descriptions, version ranges, a missing
+  transport or hash).
+- `lint_tool_surface.py` called optional parameters from the Python SDK untyped, and did not
+  notice when all arguments were wrapped in one object.
+- `lint_eval_suite.py` rejected True/False questions for naming their own answer.
+- `security_checklist.py` passed a repository with no commits without scanning it, missed
+  unpinned packages in client configs, unpinned `requirements.txt`, untagged Docker images,
+  `.env.production` and current API-key formats, failed on pinned `npx -y pkg@1.2.3`, and crashed
+  when a tracked file was deleted.
+- The k6 load-test template sent requests that a Python server answers with 400 and a
+  TypeScript server treats as 2025 traffic.
+- The MCPB manifest sample failed `mcpb validate`.
+
+### Security
+- Minimum SDK versions raised above releases with published advisories: TypeScript v2 2.3 and
+  v1 1.32, Python v2 2.2 and v1 1.30. The earlier pins allowed affected versions.
+- `mcp-server-auth` says that both SDKs accept tokens issued for another service until the
+  audience check is switched on. Upgrading alone does not do it.
+- `mcp-server-security` warns that binding to `0.0.0.0` switches off the Python SDK's `Host` and
+  `Origin` checks, and that the TypeScript SDK sends the message of any thrown error to the model.
+- `check_auth_endpoints.py` opens http(s) URLs only and does not fetch from a plain-http
+  authorization server, whatever the metadata of the probed server says.
+- `npx` commands in the skills name a version.
+
 ## [0.2.0] - 2026-08-31
 
 ### Added

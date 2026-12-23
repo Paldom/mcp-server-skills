@@ -28,7 +28,7 @@
         "makes app nodes stateless: session/tool state externalized (e.g. Redis/Postgres keyed by session id bound to user), so any node serves any request behind a standard load balancer",
         "adds liveness/readiness probes where readiness reflects real dependency health, not just process-up",
         "wires observability: one structured log line and one trace span per tool call, low-cardinality metrics (per-tool latency/error/count), identities in trace attributes not metric labels",
-        "ships via progressive rollout (canary or blue/green) verifying initialize, auth discovery, and a canonical tool call before full traffic",
+        "ships via progressive rollout (canary or blue/green) verifying server discovery, auth discovery, and a canonical tool call before full traffic",
         "notes serverless execution-time ceilings and long-lived stream implications if a serverless platform is proposed",
         "defers OAuth wiring to the auth skill and hardening to the security skill rather than re-deriving them"
       ]
@@ -47,7 +47,7 @@
       "type": "quality",
       "prompt": "How should we version our MCP server so client setups don't break?",
       "expected_behavior": [
-        "separates server/package versioning (semver, breaking change = major) from protocol revision support (date-based, negotiated per session)",
+        "separates server/package versioning (semver, breaking change = major) from protocol revision support (date-based, stated on every request)",
         "keeps tool names and schemas stable: additive fields over renames, deprecation window with notices in tool descriptions before removal",
         "maintains a compatibility note/matrix of supported protocol revisions and tested clients",
         "recommends schema-snapshot diffing in CI to catch accidental breaking changes"
@@ -61,6 +61,45 @@
         "distributes local via npm/PyPI (pinned install command) and/or MCPB, remote via the hosted Streamable HTTP endpoint",
         "keeps configuration per-mode: env credentials locally, OAuth remotely (pointing to the auth skill)",
         "lists both in the registry entry (packages plus remotes) where appropriate"
+      ]
+    },
+    {
+      "type": "quality",
+      "prompt": "write server.json so we can list this server in the mcp registry",
+      "files": {
+        "README.md": "# Orders MCP\n\nOrders MCP lets support agents search orders, explain delivery delays, and issue refunds within policy, straight from any MCP client, without opening the back office.\n\nRelease 1.4.0. Source: https://github.com/Acme-Labs/orders-mcp\n\n```bash\ndocker run -i --rm -e ORDERS_API_KEY ghcr.io/acme-labs/orders-mcp:1.4.0\n```\n"
+      },
+      "expected_behavior": [
+        "uses the GitHub owner with its capitals as the namespace",
+        "describes the Docker image as an oci package whose version is in the tag, with no separate version field",
+        "keeps the description within the registry's 100 characters",
+        "does not publish anything"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "server.json",
+            "\"name\"\\s*:\\s*\"io\\.github\\.Acme-Labs/"
+          ]
+        },
+        {
+          "file_regex": [
+            "server.json",
+            "\"identifier\"\\s*:\\s*\"ghcr\\.io/acme-labs/orders-mcp:1\\.4\\.0\""
+          ]
+        },
+        {
+          "file_regex": [
+            "server.json",
+            "\\A(?!(?:(?:(?!\"version\"\\s*:)[\\s\\S])*\"version\"\\s*:){2})"
+          ]
+        },
+        {
+          "file_regex": [
+            "server.json",
+            "\\A(?![\\s\\S]*\"description\"\\s*:\\s*\"[^\"]{101})"
+          ]
+        }
       ]
     }
   ]

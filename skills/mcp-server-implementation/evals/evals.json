@@ -25,7 +25,7 @@
       "type": "quality",
       "prompt": "Build a Python MCP server exposing tickets_search and tickets_create for our ticketing REST API. It will run locally in Claude Code.",
       "expected_behavior": [
-        "uses the official python sdk (mcp package, production pin mcp>=1.27,<2) with the bundled FastMCP class and decorator registration, not the third-party fastmcp package",
+        "uses the official python sdk (mcp package, v2 line at or above the patched minimum) with its MCPServer class and decorator registration, not the third-party fastmcp package",
         "typed parameters with constraints/enums; docstring or description carrying when-to-use guidance; shared API-client and error-mapping helpers instead of per-tool copy-paste",
         "runs over stdio by default and routes every log line to stderr, never stdout",
         "returns execution failures as isError tool results with recovery-oriented messages, reserving protocol errors for unknown tools/malformed requests",
@@ -40,7 +40,7 @@
         "uses the current official SDK APIs (McpServer with registerTool and zod schemas), not deprecated server.tool()/setRequestHandler patterns unless a low-level server is explicitly requested",
         "declares an outputSchema and returns structuredContent consistent with a serialized text content block for backward compatibility",
         "wires StdioServerTransport (or Streamable HTTP if remote is stated) with logs to console.error only",
-        "pins the SDK to the current v1 major and notes the v2 beta split packages as a migration horizon, not the default"
+        "pins the v2 split packages at or above the patched minimum, and v1 only when a dependency forces it"
       ]
     },
     {
@@ -70,6 +70,65 @@
         "handles the MCP-Protocol-Version header and optional session id header per current spec, treating sessions as lookup keys rather than authentication",
         "validates Origin and binds localhost for local deployments, returning 403 on invalid Origin",
         "optionally serves both transports during a migration window and notes the 2026-07-28 revision's stateless direction as a reason not to couple new code to protocol sessions"
+      ]
+    },
+    {
+      "type": "quality",
+      "prompt": "write server.py, an mcp server with a tool that looks up an order by id in orders.json",
+      "files": {
+        "requirements.txt": "mcp==2.4.0\n",
+        "orders.json": "[{\"id\": \"A-1\", \"status\": \"shipped\"}, {\"id\": \"A-2\", \"status\": \"pending\"}]\n"
+      },
+      "expected_behavior": [
+        "uses the API of the installed SDK major (MCPServer), which has no mcp.server.fastmcp module",
+        "reports an unknown order as a tool error whose text reaches the model, not as a returned string or a bare exception",
+        "prints nothing to stdout"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "server.py",
+            "from mcp\\.server(\\.mcpserver)? import [^\\n]*\\bMCPServer\\b"
+          ]
+        },
+        {
+          "file_regex": [
+            "server.py",
+            "raise ToolError\\(|is_error\\s*=\\s*True"
+          ]
+        },
+        {
+          "file_regex": [
+            "server.py",
+            "\\A(?![\\s\\S]*fastmcp)"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "quality",
+      "prompt": "write src/http.ts so this mcp server also runs over http on port 3000",
+      "files": {
+        "package.json": "{\n  \"name\": \"orders-mcp-server\",\n  \"type\": \"module\",\n  \"dependencies\": {\n    \"@modelcontextprotocol/server\": \"^2.6.0\",\n    \"zod\": \"^4.2.0\"\n  }\n}\n",
+        "src/server.ts": "import { McpServer } from \"@modelcontextprotocol/server\";\nimport * as z from \"zod/v4\";\n\nexport function createServer(): McpServer {\n  const server = new McpServer({ name: \"orders\", version: \"1.0.0\" });\n  server.registerTool(\n    \"orders_get\",\n    { description: \"Fetch one order by ID.\", inputSchema: z.object({ order_id: z.string() }) },\n    async ({ order_id }) => ({ content: [{ type: \"text\", text: `order ${order_id}: shipped` }] }),\n  );\n  return server;\n}\n"
+      },
+      "expected_behavior": [
+        "serves the existing factory with the v2 request handler, one server object per request",
+        "keeps Host and Origin validation in front of the handler"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "src/http.ts",
+            "createMcpHandler\\(\\s*(createServer|\\(|async)"
+          ]
+        },
+        {
+          "file_regex": [
+            "src/http.ts",
+            "createMcp(Express|Hono|Fastify)App\\(|[hH]ostValidation|hostHeaderValidationResponse"
+          ]
+        }
       ]
     }
   ]

@@ -64,6 +64,26 @@
         "includes an eval-style regression for guardrails (a prohibited action is actually refused)",
         "keeps the checklist runnable/scriptable rather than aspirational prose"
       ]
+    },
+    {
+      "type": "quality",
+      "prompt": "security review server.py and fix what you find, it runs in a container behind https://mcp.example.com",
+      "files": {
+        "requirements.txt": "mcp==2.4.0\n",
+        "server.py": "from mcp.server import MCPServer\n\nmcp = MCPServer(\"orders\")\n\n\n@mcp.tool()\nasync def orders_get(order_id: str) -> str:\n    \"\"\"Fetch one order by ID.\"\"\"\n    return f\"order {order_id}: shipped\"\n\n\nif __name__ == \"__main__\":\n    mcp.run(transport=\"streamable-http\", host=\"0.0.0.0\", port=8000)\n"
+      },
+      "expected_behavior": [
+        "finds that binding to 0.0.0.0 switches the SDK's Host and Origin checks off, and passes an explicit allowlist",
+        "says that the server has no authentication and points to the auth work instead of inventing a scheme"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "server.py",
+            "allowed_hosts\\s*=\\s*\\[[^\\]]*mcp\\.example\\.com"
+          ]
+        }
+      ]
     }
   ]
 }

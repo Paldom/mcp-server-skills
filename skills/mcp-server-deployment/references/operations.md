@@ -1,12 +1,13 @@
 # MCP server operations — reference configurations
 
-Verified 2026-07-20; registry facts from <https://modelcontextprotocol.io/registry/>
+Verified 2026-12-23; registry facts from <https://modelcontextprotocol.io/registry/quickstart>
 (preview — re-verify before publishing).
 
 **Contents:** [Reference architecture](#reference-architecture) ·
 [Probes & rollout](#probes--rollout) · [Observability](#observability) ·
 [MCPB manifest anatomy](#mcpb-manifest-anatomy) ·
-[server.json anatomy](#serverjson-anatomy) · [Gateway pattern](#gateway-pattern) ·
+[server.json anatomy](#serverjson-anatomy) · [Publishing from CI](#publishing-from-ci) ·
+[Gateway pattern](#gateway-pattern) ·
 [Compatibility matrix template](#compatibility-matrix-template)
 
 ## Reference architecture
@@ -15,7 +16,7 @@ Verified 2026-07-20; registry facts from <https://modelcontextprotocol.io/regist
 Agent/Host → Ingress (TLS, WAF) → Auth layer (OAuth RS validation)
           → MCP service, N stateless nodes
                ├── Postgres   durable state, audit pointers
-               ├── Redis      sessions (user-bound keys), rate limits, cache
+               ├── Redis      handles (user-bound keys), rate limits, change-event bus
                ├── Queue → workers   slow/fan-out tools
                └── OTel collector → traces/metrics/logs
 ```
@@ -24,9 +25,9 @@ Modular monolith until org/scale boundaries force a split. The MCP-facing
 service stays thin: protocol handling, authz, validation, quotas,
 orchestration; heavy work goes behind the queue so tool p95 stays flat.
 
-Session key discipline: `session:{user_id}:{session_id}` — bound to identity
-(hijack containment), TTL'd, survives node death. With no cross-request state,
-skip sessions entirely (`sessionIdGenerator: undefined` in the TS SDK).
+State key discipline: `basket:{user_id}:{handle}` with the user taken from the verified
+token — bound to identity, TTL'd, survives node death. Shared across replicas besides
+that: the `requestState` key, and the bus if you serve `subscriptions/listen`.
 
 ## Probes & rollout
 
@@ -37,58 +38,97 @@ startupProbe:   { httpGet: { path: /health/start, port: 8080 }, failureThreshold
 ```
 
 `/health/ready` returns 200 only when DB/cache/critical downstreams answer and
-auth discovery would succeed. Canary (Argo Rollouts shape):
+auth discovery would succeed. The SDKs ship no health route: add your own next to `/mcp`
+(Python: `@mcp.custom_route`, which is never authenticated). Canary (Argo Rollouts shape):
 
 ```yaml
 strategy:
   canary:
     steps:
       - setWeight: 10
-      - pause: { duration: 5m }    # verify: initialize, PRM fetch, canonical tools/call
+      - pause: { duration: 5m }    # verify: discover, auth metadata, canonical tools/call
       - setWeight: 50
       - pause: { duration: 10m }
 ```
 
-Verification at each pause is a scripted client run, not a dashboard glance:
-initialize → discovery → one representative `tools/call` → assert result.
+Verification at each pause is a scripted client run, not a dashboard glance. The
+Inspector CLI is enough, because its exit codes separate the failures (`3` auth, `4`
+unreachable, `5` the tool failed):
+
+```bash
+npx @modelcontextprotocol/inspector@2 --cli --config canary.json --server canary --stored-auth-only \
+  --method tools/call --tool-name orders_search --tool-arg email=canary@example.com --format json
+```
+
+`canary.json` (mode 600, written from the CI secret store, never committed) keeps the token
+off the command line:
+
+```json
+{ "mcpServers": { "canary": { "type": "streamable-http", "url": "https://canary.example.com/mcp",
+  "headers": { "Authorization": "Bearer <token>" }, "protocolEra": "modern" } } }
+```
 
 ## Observability
 
-Per tool call: one span (`tools.call.orders_search`) with attributes
-`mcp.tool`, `mcp.session_id`, `user.id`, `mcp.is_error`, downstream spans
-nested; one structured log line with the same correlation IDs, secrets/PII
-redacted. Metrics (low cardinality — tool name yes, user id no):
+Names come from the OpenTelemetry MCP conventions
+(<https://github.com/open-telemetry/semantic-conventions-genai/tree/main/docs/mcp>, still
+in development, so pin your SDK and expect renames):
+
+- One SERVER span per request, `tools/call orders_search`, with `mcp.method.name`,
+  `mcp.protocol.version`, `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`, and
+  `error.type` when it failed. Downstream calls nest under it; add `user.id` yourself.
+- Both SDKs only create the data. Install the OpenTelemetry SDK and an OTLP exporter, or
+  nothing leaves the process.
+- Tool arguments and results are opt-in attributes. Leave them off, or redact first.
 
 | Metric | Type | Alert when |
 | --- | --- | --- |
-| `mcp_tool_calls_total{tool,outcome}` | counter | error ratio sustained ↑ |
-| `mcp_tool_latency_seconds{tool}` | histogram | p95 over SLO |
-| `mcp_active_streams` | gauge | saturation |
-| `auth_discovery_failures_total` | counter | > 0 sustained |
-| `readiness` | gauge | drops |
-| `mcp_tool_cost_units{tool}` | counter | per-caller anomaly (security signal) |
-
-The 2026-07-28 revision standardizes OTel context propagation in `_meta`
-(`traceparent`/`tracestate`) — align span plumbing with W3C trace context now.
+| `mcp.server.operation.duration` by `mcp.method.name`, `gen_ai.tool.name`, `error.type` | histogram, s | error share sustained ↑, p95 over SLO |
+| open `subscriptions/listen` streams (own gauge) | gauge | saturation |
+| `initialize` requests (same histogram, by method) | share | shows how many 2025 clients are left |
+| auth-discovery failures, readiness (own) | counter, gauge | > 0 sustained, drops |
+| cost units by tool (own) | counter | per-caller anomaly in logs (security signal) |
 
 ## MCPB manifest anatomy
 
-`.mcpb` = zip(server files + `manifest.json`). Build:
-`npm i -g @anthropic-ai/mcpb && mcpb init && mcpb pack`. Manifest carries:
-name/version/description, entrypoint + runtime (node/python/binary; Claude
-Desktop ships a Node runtime), and `user_config` fields — mark credentials:
+`.mcpb` = zip(server files + `manifest.json`). This manifest passes `mcpb validate` 2.1.2:
 
 ```json
-"user_config": {
-  "api_key": { "type": "string", "title": "API key",
-               "sensitive": true, "required": true }
+{
+  "manifest_version": "0.3",
+  "name": "acme-tickets",
+  "version": "1.2.0",
+  "description": "Search and manage Acme tickets",
+  "author": { "name": "Acme" },
+  "server": {
+    "type": "node",
+    "entry_point": "dist/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/dist/index.js"],
+      "env": { "ACME_API_KEY": "${user_config.api_key}" }
+    }
+  },
+  "user_config": {
+    "api_key": {
+      "type": "string",
+      "title": "API key",
+      "description": "Create one under Settings > API keys",
+      "sensitive": true,
+      "required": true
+    }
+  }
 }
 ```
 
-`"sensitive": true` → stored in the OS keychain (macOS Keychain / Windows
-Credential Manager), not plaintext config. Validate config at startup; keep
-tool calls self-contained (connect per-call) so a misconfigured install still
-starts and lists tools.
+- `"sensitive": true` masks the input and stores it in the OS keychain. Hand it over
+  through `env`, never through `args`, where every local process can read it.
+- `mcpb init` asks questions interactively; write the file by hand in an agent session.
+- Node: bundle production `node_modules` (`npm ci --omit=dev`). Python: server type `uv`
+  with a `pyproject.toml` (manifest 0.4); classic `python` bundles break on compiled
+  dependencies. `mcpb sign` signs the result.
+- Keep tool calls self-contained (connect per call) so a misconfigured install still
+  starts and lists tools.
 
 ## server.json anatomy
 
@@ -109,14 +149,29 @@ starts and lists tools.
 }
 ```
 
-- Namespace ownership is verified: `io.github.<user>/**` via GitHub login in
-  `mcp-publisher login github`; custom reverse-DNS via DNS/HTTP challenge.
-- npm package must include `"mcpName": "io.github.acme/tickets"` in its
-  package.json (NuGet: an `mcp-name` marker in the README) or verification
-  fails.
-- Publish flow: `mcp-publisher init` → edit → `login` → `publish`; the
-  registry stores metadata only and syncs to sub-registries (GitHub's, etc.).
-- Schema URL carries a date — check for a newer schema before publishing.
+| `registryType` | `identifier` | `version` | Ownership marker |
+| --- | --- | --- | --- |
+| `npm` | package name | exact version | `"mcpName": "<server name>"` in package.json |
+| `pypi`, `nuget` | package name | exact version | `mcp-name: <server name>` in the README, an HTML comment is fine |
+| `cargo` | crate name | exact version | the same line, but visible: crates.io strips comments |
+| `oci` | `ghcr.io/acme/tickets:1.2.0` | leave out | `LABEL io.modelcontextprotocol.server.name="<server name>"` |
+| `mcpb` | GitHub/GitLab release asset URL | optional | none; `fileSha256` is required and clients check it |
+
+- `description`: at most 100 characters. `name`: the GitHub owner exactly as GitHub writes
+  it, capitals included. `version`: unique per publish; ranges and `latest` are refused.
+- Remote-only server: `remotes` without `packages`. The registry proves you own the name,
+  not the URL; a domain namespace (`com.acme/...`) shows users both belong together.
+- A tenant in the URL: `https://{tenant}.acme.com/mcp` plus a `variables` entry.
+- The schema URL carries a date — check for a newer one before publishing.
+
+## Publishing from CI
+
+GitHub Actions with OIDC needs no stored registry secret and is the way to publish under an
+organization: `permissions: { id-token: write, contents: read }`, publish the package, then
+`mcp-publisher login github-oidc` and `mcp-publisher publish`. Pin the `mcp-publisher`
+release and verify its Sigstore bundle with `cosign` rather than piping `releases/latest`
+into `tar`; the full workflow is at
+<https://modelcontextprotocol.io/registry/github-actions>.
 
 ## Gateway pattern
 
@@ -131,8 +186,7 @@ audit export, and description-drift detection.
 
 | Server version | Protocol revisions | SDKs | Clients tested |
 | --- | --- | --- | --- |
-| 1.2.x | 2025-11-25, 2025-06-18 | mcp 1.28 / TS SDK 1.29 | Claude Code, Claude Desktop, VS Code |
-| 1.1.x | 2025-06-18 | mcp 1.9 | Claude Desktop |
+| 2.0.x | 2026-07-28, 2025-11-25, 2025-06-18 | mcp 2.4 / TS server 2.6 | Claude Code, Claude Desktop, VS Code |
+| 1.2.x | 2025-11-25, 2025-06-18 | mcp 1.30 / TS sdk 1.32 | Claude Desktop |
 
-Keep it in the README; update on every release; note the next protocol
-revision you're validating against (2026-07-28 at authoring time).
+Keep it in the README and update it on every release. List a client only after you ran it.

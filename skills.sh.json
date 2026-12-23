@@ -4,7 +4,7 @@
   "groupings": [
     {
       "title": "Design & build",
-      "description": "Shape a tool surface agents can actually use, then implement it on the official SDKs.",
+      "description": "Decide which few tools your server should offer, then build it on the current TypeScript or Python SDK.",
       "skills": [
         "mcp-server-design",
         "mcp-server-implementation"
@@ -12,7 +12,7 @@
     },
     {
       "title": "Secure",
-      "description": "Spec-correct OAuth and defenses against the attacks MCP servers actually face.",
+      "description": "Refuse tokens meant for other services, and close the holes attackers use on MCP servers, from poisoned tools to SSRF.",
       "skills": [
         "mcp-server-auth",
         "mcp-server-security"
@@ -20,7 +20,7 @@
     },
     {
       "title": "Ship",
-      "description": "Prove the server works with real agent evals, then run and distribute it in production.",
+      "description": "Measure whether agents finish real tasks with your server, then host it, package it and list it in the MCP Registry.",
       "skills": [
         "mcp-server-testing",
         "mcp-server-deployment"

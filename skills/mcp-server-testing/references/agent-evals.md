@@ -2,7 +2,7 @@
 
 Methodology synthesized from Anthropic's `mcp-builder` skill
 (github.com/anthropics/skills, Apache-2.0 — rewritten here), Anthropic
-engineering guidance, and GitHub's offline-eval practice; verified 2026-07-20.
+engineering guidance, and GitHub's offline-eval practice; verified 2026-12-23.
 
 **Contents:** [Question requirements](#question-requirements) ·
 [Good vs bad questions](#good-vs-bad-questions) ·
@@ -80,8 +80,10 @@ answers, then scores `response` by normalized exact match. Collect per
 question: correct/incorrect, wall time, tool-call count and sequence, tokens,
 and the agent's `feedback` text (it names confusing tools remarkably well).
 Anthropic ships a runnable reference harness in its `mcp-builder` skill
-(`scripts/evaluation.py`, Apache-2.0) — usable as-is or as a template; grade
-with a current model, and prefer a different model/session than the one under
+(`scripts/evaluation.py`, Apache-2.0). Two things to fix before its first run: it
+imports a function that `mcp` 2.x removed, so install it in its own environment with
+`mcp>=1.30,<2` (it can still test a v2 server), and its default model is an old one, so
+pass a current model with `-m`. Prefer a different model/session than the one under
 tuning (self-grading is near random).
 
 ## Report-driven iteration
@@ -116,11 +118,14 @@ detectors catch collisions before they ship.
 
 ## Load-test template
 
-k6, realistic `tools/call` traffic:
+The Inspector's `--load` covers most needs (SKILL.md, step 7). With k6, send what a real
+2026-07-28 client sends; without these headers and `_meta` a server treats the call as
+2025 traffic, or answers 400:
 
 ```javascript
 import http from "k6/http";
 import { check } from "k6";
+const VERSION = "2026-07-28";
 export const options = {
   vus: 100, duration: "5m",
   thresholds: { http_req_failed: ["rate<0.01"], http_req_duration: ["p(95)<500"] },
@@ -128,11 +133,18 @@ export const options = {
 export default function () {
   const res = http.post("https://mcp.example.com/mcp", JSON.stringify({
     jsonrpc: "2.0", id: 1, method: "tools/call",
-    params: { name: "orders_search", arguments: { email: "load@example.com" } },
+    params: {
+      name: "orders_search", arguments: { email: "load@example.com" },
+      _meta: { "io.modelcontextprotocol/protocolVersion": VERSION,
+               "io.modelcontextprotocol/clientCapabilities": {} },
+    },
   }), { headers: { "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream",
+                   "MCP-Protocol-Version": VERSION,
+                   "Mcp-Method": "tools/call", "Mcp-Name": "orders_search",
                    "Authorization": `Bearer ${__ENV.TOKEN}` } });
-  check(res, { ok: (r) => r.status === 200 || r.status === 202 });
+  // a failed tool is still HTTP 200, so the status alone proves nothing
+  check(res, { ok: (r) => r.status === 200 && !r.body.includes('"isError":true') });
 }
 ```
 
@@ -142,9 +154,14 @@ Include one expensive tool in the mix; identify the limiting resource
 ## CLI reference
 
 ```bash
-npx @modelcontextprotocol/inspector <server-launch-cmd>   # web UI :6274; -e KEY=val for env
-uv run mcp dev server.py                                  # python dev shortcut
-npx @modelcontextprotocol/conformance server --url http://localhost:3000/mcp
-npx @modelcontextprotocol/conformance client --command "node dist/index.js" --scenario initialize
-npx @modelcontextprotocol/conformance list                # scenarios; --spec-version selects revision
+npx @modelcontextprotocol/inspector@2 <server-launch-cmd>       # web UI; prints a URL with a token
+npx @modelcontextprotocol/inspector@2 --cli --help              # every flag
+uv run mcp dev server.py                                        # the same UI for a Python server
+npx @modelcontextprotocol/conformance@0.2.0 list --server       # scenarios and the revisions they cover
+npx @modelcontextprotocol/conformance@0.2.0 server --url URL --scenario NAME --spec-version 2025-11-25
 ```
+
+The Inspector needs a current Node 22, 24 or 26. Methods for `--method`: `tools/list`,
+`tools/call`, `resources/list`, `resources/read --uri`, `prompts/list`,
+`prompts/get --prompt-name`, `initialize`. `--tool-args-json '{...}'` passes nested
+arguments. A CI job that must not open a login page adds `--stored-auth-only`.

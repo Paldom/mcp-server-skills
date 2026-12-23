@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Mcp Server Skills! This repo distributes Agent Skills, so the
+Thanks for helping improve MCP Server Skills! This repo distributes Agent Skills, so the
 bar is: every skill must trigger reliably, do one thing well, and pass the validator.
 
 ## Proposing a skill
