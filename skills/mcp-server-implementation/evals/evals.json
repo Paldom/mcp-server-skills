@@ -130,6 +130,9 @@
           ]
         }
       ]
-    }
+    },
+    {"type": "should_trigger", "prompt": "port server.py from FastMCP to the mcp 2.x sdk"},
+    {"type": "should_trigger", "prompt": "clients of src/server.ts fail with Unsupported protocol version -32022"},
+    {"type": "should_trigger", "prompt": "upgrade our TypeScript MCP server in ./server to the 2026-07-28 spec"}
   ]
 }

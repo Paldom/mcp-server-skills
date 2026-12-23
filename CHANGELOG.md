@@ -7,6 +7,8 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 All six skills now target MCP spec revision 2026-07-28 and the v2 SDKs (TypeScript
 `@modelcontextprotocol/server`, Python `mcp` 2.x), which replaced the versions they were
 written for. Servers that must stay on v1 are covered too.
@@ -27,6 +29,8 @@ written for. Servers that must stay on v1 are covered too.
 - Every bundled script has a `--self-test`. `lint_tool_surface.py` also reads a saved
   `tools/list` response, so a running server can be linted.
 - Graded quality cases for all six skills.
+- `mcp-server-implementation`: three routing cases for moving to SDK v2, measured live. The
+  existing description loads on all of them, so a new one was tested and not adopted.
 
 ### Changed
 - Code samples are for SDK v2, and each was run before it was included.
@@ -90,7 +94,6 @@ written for. Servers that must stay on v1 are covered too.
 ### Fixed
 - Findings the new lint gate surfaced in this repo's own scripts, fixed at the
   source; where a rule was wrong for a line it is suppressed there with its reason.
-
 
 ### Added
 - `mcp-server-design`: designs an MCP server's tool/resource/prompt surface — outcome-oriented consolidation, tool budget, SEP-986 naming, descriptions-as-prompts, flat typed schemas, pagination contracts, agent-readable errors; ships a deterministic surface linter.
